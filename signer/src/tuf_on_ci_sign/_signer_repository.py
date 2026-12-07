@@ -577,6 +577,7 @@ class SignerRepository(Repository):
         else:
             delegator_cm = self.edit_targets()
 
+        key_revoked = False
         with delegator_cm as delegator:
             changed = False
             try:
@@ -607,6 +608,7 @@ class SignerRepository(Repository):
                 else:
                     # signer was removed or key is being rotated
                     delegator.revoke_key(keyid, rolename)
+                    key_revoked = True
                     changed = True
 
             # Add user themselves
@@ -643,11 +645,17 @@ class SignerRepository(Repository):
                 # Exit the edit-contextmanager without saving if no changes were done
                 raise AbortEdit(f"No changes to delegator of {rolename}")
 
-        # Modify the role itself
+        # Modify the role itself (also bump version when a delegated role key
+        # is revoked so consistent-snapshot metadata is not modified in place)
+        bump_role = key_revoked and rolename != "root"
         with self.edit(rolename) as signed:
             expiry = signed.unrecognized_fields.get("x-tuf-on-ci-expiry-period")
             signing = signed.unrecognized_fields.get("x-tuf-on-ci-signing-period")
-            if expiry == config.expiry_period and signing == config.signing_period:
+            if (
+                expiry == config.expiry_period
+                and signing == config.signing_period
+                and not bump_role
+            ):
                 raise AbortEdit(f"No changes to {rolename}")
 
             signed.unrecognized_fields["x-tuf-on-ci-expiry-period"] = (

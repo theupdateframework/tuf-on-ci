@@ -256,3 +256,87 @@ class TestRotateSigners(unittest.TestCase):
         self.assertEqual(repo._invites, {})
         self.assertEqual(repo.root().roles["root"].keyids, [new_key.keyid])
         self.assertEqual(repo.unsigned, {"root"})
+
+    def _make_repo_with_targets(self, user_name: str, signers: list[str], threshold=1):
+        from types import SimpleNamespace
+
+        from securesystemslib.signer import Signature
+        from tuf.api.metadata import Metadata, Root, Targets
+
+        prev_dir = TemporaryDirectory()
+        cur_dir = TemporaryDirectory()
+        self.addCleanup(prev_dir.cleanup)
+        self.addCleanup(cur_dir.cleanup)
+
+        root = Root(version=1)
+        root.unrecognized_fields["x-tuf-on-ci-expiry-period"] = 365
+        root.unrecognized_fields["x-tuf-on-ci-signing-period"] = 60
+        root.roles["root"].threshold = threshold
+        root.roles["targets"].threshold = threshold
+
+        targets = Targets(version=8)
+        targets.unrecognized_fields["x-tuf-on-ci-expiry-period"] = 365
+        targets.unrecognized_fields["x-tuf-on-ci-signing-period"] = 60
+        targets_md = Metadata(targets)
+
+        for i, owner in enumerate(signers):
+            key = self._make_key(owner, f"old-pub-{i}")
+            root.add_key(key, "root")
+            root.add_key(key, "targets")
+            targets_md.signatures[key.keyid] = Signature(key.keyid, f"deadbeef0{i}")
+
+        root_bytes = Metadata(root).to_bytes()
+        targets_bytes = targets_md.to_bytes()
+        for d in (prev_dir.name, cur_dir.name):
+            with open(os.path.join(d, "root.json"), "wb") as f:
+                f.write(root_bytes)
+            with open(os.path.join(d, "targets.json"), "wb") as f:
+                f.write(targets_bytes)
+
+        user = SimpleNamespace(name=user_name)
+        return SignerRepository(cur_dir.name, prev_dir.name, user)  # type: ignore[arg-type]
+
+    def test_rotate_targets_bumps_version_and_clears_old_signatures(self):
+        from securesystemslib.signer import Signature
+
+        repo = self._make_repo_with_targets("@alice", ["@alice", "@bob"], threshold=2)
+        old_keyids = set(repo.root().roles["targets"].keyids)
+
+        config = repo.get_role_config("targets")
+        assert config is not None
+        new_alice = self._make_key(None, "new-alice-pub")
+        repo.set_role_config(
+            "targets", config, new_alice, rotate_signers=["@alice", "@bob"]
+        )
+
+        targets_md = repo.open("targets")
+        self.assertEqual(targets_md.signed.version, 9)
+        self.assertEqual(list(targets_md.signatures.keys()), [new_alice.keyid])
+        self.assertTrue(old_keyids.isdisjoint(targets_md.signatures.keys()))
+        self.assertEqual(repo.unsigned, {"targets"})
+
+        # Simulate @alice signing v9 before @bob accepts the invite
+        targets_md.signatures[new_alice.keyid] = Signature(new_alice.keyid, "cafebabe")
+        repo._write("targets", targets_md)
+
+        # When @bob accepts (no revocation), v9 and @alice's signature are preserved
+        repo.user.name = "@bob"
+        bob_config = repo.get_role_config("targets")
+        assert bob_config is not None
+        new_bob = self._make_key(None, "new-bob-pub")
+        repo.set_role_config("targets", bob_config, new_bob)
+
+        after_bob = repo.open("targets")
+        self.assertEqual(after_bob.signed.version, 9)
+        self.assertEqual(after_bob.signatures[new_alice.keyid].signature, "cafebabe")
+        self.assertIn("targets", repo.unsigned)
+
+    def test_rotate_root_does_not_bump_targets(self):
+        repo = self._make_repo_with_targets("@alice", ["@alice"], threshold=1)
+        config = repo.get_role_config("root")
+        assert config is not None
+        new_alice = self._make_key(None, "new-alice-pub")
+        repo.set_role_config("root", config, new_alice, rotate_signers=["@alice"])
+
+        self.assertEqual(repo.root().version, 2)
+        self.assertEqual(repo.targets().version, 8)
