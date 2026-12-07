@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from securesystemslib.signer import SSlibKey
 
 from tuf_on_ci_sign._signer_repository import (
+    OfflineConfig,
     SignerRepository,
     _find_changed_roles,
     build_paths,
@@ -158,3 +159,100 @@ class TestFindChangedRoles(unittest.TestCase):
             f.write('{"changed": true}')
 
         self.assertEqual(_find_changed_roles(known_good, signing_event), ["targets"])
+
+
+class TestRotateSigners(unittest.TestCase):
+    """Test key rotation via SignerRepository.set_role_config()"""
+
+    def _make_key(self, owner: str | None, pub: str) -> SSlibKey:
+        key = SSlibKey(
+            "tmp",
+            "ecdsa",
+            "ecdsa-sha2-nistp256",
+            {"public": pub},
+            unrecognized_fields={},
+        )
+        if owner is not None:
+            set_key_field(key, "keyowner", owner)
+        return key
+
+    def _make_repo(self, user_name: str, signers: list[str], threshold: int = 1):
+        from types import SimpleNamespace
+
+        from tuf.api.metadata import Metadata, Root
+
+        prev_dir = TemporaryDirectory()
+        cur_dir = TemporaryDirectory()
+        self.addCleanup(prev_dir.cleanup)
+        self.addCleanup(cur_dir.cleanup)
+
+        root = Root(version=1)
+        root.unrecognized_fields["x-tuf-on-ci-expiry-period"] = 365
+        root.unrecognized_fields["x-tuf-on-ci-signing-period"] = 60
+        root.roles["root"].threshold = threshold
+        for i, owner in enumerate(signers):
+            root.add_key(self._make_key(owner, f"old-pub-{i}"), "root")
+
+        md_bytes = Metadata(root).to_bytes()
+        for d in (prev_dir.name, cur_dir.name):
+            with open(os.path.join(d, "root.json"), "wb") as f:
+                f.write(md_bytes)
+
+        user = SimpleNamespace(name=user_name)
+        return SignerRepository(cur_dir.name, prev_dir.name, user)  # type: ignore[arg-type]
+
+    def test_rotate_all_as_non_signer(self):
+        repo = self._make_repo("@maint", ["@alice", "@bob"], threshold=2)
+        self.assertEqual(repo.get_active_signers("root"), ["@alice", "@bob"])
+
+        config = repo.get_role_config("root")
+        assert config is not None
+        repo.set_role_config("root", config, None, rotate_signers=["@alice", "@bob"])
+
+        self.assertEqual(repo.get_active_signers("root"), [])
+        self.assertEqual(repo._invites, {"@alice": ["root"], "@bob": ["root"]})
+        self.assertEqual(repo.root().roles["root"].threshold, 2)
+        self.assertEqual(repo.unsigned, set())
+
+    def test_rotate_all_as_signer(self):
+        repo = self._make_repo("@alice", ["@alice", "@bob"], threshold=2)
+        old_keys = {k.keyid for k in repo._get_keys("root")}
+
+        config = repo.get_role_config("root")
+        assert config is not None
+        new_alice_key = self._make_key(None, "new-alice-pub")
+        repo.set_role_config(
+            "root", config, new_alice_key, rotate_signers=["@alice", "@bob"]
+        )
+
+        self.assertEqual(repo.get_active_signers("root"), ["@alice"])
+        self.assertEqual(repo.root().roles["root"].keyids, [new_alice_key.keyid])
+        self.assertNotIn(new_alice_key.keyid, old_keys)
+        self.assertEqual(repo._invites, {"@bob": ["root"]})
+        self.assertEqual(repo.unsigned, set())
+
+    def test_rotate_subset_keeps_other_keys(self):
+        repo = self._make_repo("@alice", ["@alice", "@bob"], threshold=2)
+        old_alice_id = repo.root().roles["root"].keyids[0]
+
+        config = repo.get_role_config("root")
+        assert config is not None
+        repo.set_role_config("root", config, None, rotate_signers=["@bob"])
+
+        self.assertEqual(repo.get_active_signers("root"), ["@alice"])
+        self.assertEqual(repo.root().roles["root"].keyids, [old_alice_id])
+        self.assertEqual(repo._invites, {"@bob": ["root"]})
+
+    def test_rotate_single_signer_marks_unsigned(self):
+        repo = self._make_repo("@alice", ["@alice"], threshold=1)
+        new_key = self._make_key(None, "new-alice-pub")
+        repo.set_role_config(
+            "root",
+            OfflineConfig(["@alice"], 1, 365, 60),
+            new_key,
+            rotate_signers=["@alice"],
+        )
+
+        self.assertEqual(repo._invites, {})
+        self.assertEqual(repo.root().roles["root"].keyids, [new_key.keyid])
+        self.assertEqual(repo.unsigned, {"root"})

@@ -24,6 +24,24 @@ from tuf_on_ci_sign._user import User
 
 logger = logging.getLogger(__name__)
 
+# Mapping from YubiKey PIV slot name to PKCS#11 CKA_ID used by libykcs11
+PIV_SLOTS: dict[str, int] = {
+    "9a": 1,
+    "9c": 2,
+    "9d": 3,
+    "9e": 4,
+    **{f"{slot:02x}": i for i, slot in enumerate(range(0x82, 0x96), start=5)},
+}
+
+
+def _parse_piv_slot(value: str) -> int:
+    slot = value.strip().lower()
+    if slot in PIV_SLOTS:
+        return PIV_SLOTS[slot]
+    raise click.BadParameter(
+        f"Unsupported PIV slot '{value}' (expected 9a, 9c, 9d, 9e, or 82-95)"
+    )
+
 
 @contextmanager
 def signing_event(name: str, config: User) -> Generator[SignerRepository, None, None]:
@@ -81,8 +99,13 @@ def get_signing_key_input() -> tuple[Key, str]:
             default=True,
             show_default=False,
         )
+        hsm_keyid: int = click.prompt(
+            bold("Enter PIV slot (9a, 9c, 9d, 9e, or 82-95)"),
+            default="9c",
+            value_proc=_parse_piv_slot,
+        )
         try:
-            uri, key = HSMSigner.import_()
+            uri, key = HSMSigner.import_(hsm_keyid=hsm_keyid)
         except Exception as e:
             raise click.ClickException(f"Failed to read HW key: {e}") from e
     else:

@@ -133,6 +133,7 @@ signer_init()
         ""                  # Configure online roles? [enter to continue]
         "2"                 # Choose signing key [2: yubikey]
         ""                  # Insert HW key and press enter
+        ""                  # Enter PIV slot [9c]
         "0000"              # sign root
         "0000"              # sign targets
         ""                  # press enter to push
@@ -163,6 +164,7 @@ signer_add_delegation()
         ""                  # Configure sole delegated? [enter to continue]
         "2"                 # Choose signing key [2: yubikey]
         ""                  # Insert HW key and press enter
+        ""                  # Enter PIV slot [9c]
         "0000"              # sign targets
         "0000"              # sign delegated
         ""                  # press enter to push
@@ -224,6 +226,7 @@ signer_init_shorter_snapshot_expiry()
         ""                  # Configure online roles? [enter to continue]
         "2"                 # Choose signing key [2: yubikey]
         ""                  # Insert HW key and press enter
+        ""                  # Enter PIV slot [9c]
         "0000"              # sign root
         "0000"              # sign targets
         ""                  # press enter to push
@@ -260,6 +263,7 @@ signer_init_offline_roles_in_signing_period()
         ""                  # Configure online roles? [enter to continue]
         "2"                 # Choose signing key [2: yubikey]
         ""                  # Insert HW key and press enter
+        ""                  # Enter PIV slot [9c]
         "0000"              # sign root
         "0000"              # sign targets
         ""                  # press enter to push
@@ -294,6 +298,7 @@ signer_init_multiuser()
         ""                  # Configure online roles? [enter to continue]
         "2"                 # Choose signing key [2: yubikey]
         ""                  # Insert HW key and press enter
+        ""                  # Enter PIV slot [9c]
         "0000"              # sign targets
         ""                  # press enter to push
     )
@@ -318,6 +323,7 @@ signer_accept_invite()
     INPUT=(
         "2"                 # Choose signing key [2: yubikey]
         ""                  # Insert HW and press enter
+        ""                  # Enter PIV slot [9c]
         "0000"              # sign targets
         ""                  # press enter to push
     )

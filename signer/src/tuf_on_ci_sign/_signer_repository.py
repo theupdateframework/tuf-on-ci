@@ -512,14 +512,31 @@ class SignerRepository(Repository):
 
         return OfflineConfig(signers, threshold, expiry, signing)
 
+    def get_active_signers(self, rolename: str) -> list[str]:
+        """Return offline signers that currently have a key in the role."""
+        return [
+            key.unrecognized_fields[TAG_KEYOWNER]
+            for key in self._get_keys(rolename)
+            if TAG_KEYOWNER in key.unrecognized_fields
+        ]
+
     def set_role_config(
-        self, rolename: str, config: OfflineConfig, signing_key: Key | None
+        self,
+        rolename: str,
+        config: OfflineConfig,
+        signing_key: Key | None,
+        rotate_signers: list[str] | None = None,
     ):
         """Store delegation & role configuration in metadata.
 
-        signing_key is only used if user is configured as signer"""
+        signing_key is only used if user is configured as signer.
+        rotate_signers lists existing signers whose keys should be revoked and
+        re-invited.
+        """
         if rolename in ["timestamp", "snapshot"]:
             raise ValueError("online roles not supported")
+
+        rotate_set = set(rotate_signers or [])
 
         # Remove invites for the role
         new_invites = {}
@@ -541,11 +558,12 @@ class SignerRepository(Repository):
                 # key is known
                 continue
 
-            # Does signer already have a key?
+            # Does signer already have a key (that is not being rotated)?
             is_signer = False
-            for key in self._get_keys(rolename):
-                if signer == get_signer(key):
-                    is_signer = True
+            if signer not in rotate_set:
+                for key in self._get_keys(rolename):
+                    if signer == get_signer(key):
+                        is_signer = True
 
             # If signer does not have key, add invitation
             if not is_signer:
@@ -583,11 +601,11 @@ class SignerRepository(Repository):
             for keyid in keyids:
                 key = delegator.get_key(keyid)
                 key_owner = get_signer(key)
-                if key_owner in config.signers:
+                if key_owner in config.signers and key_owner not in rotate_set:
                     # signer is still a signer
                     config.signers.remove(key.unrecognized_fields[TAG_KEYOWNER])
                 else:
-                    # signer was removed
+                    # signer was removed or key is being rotated
                     delegator.revoke_key(keyid, rolename)
                     changed = True
 
