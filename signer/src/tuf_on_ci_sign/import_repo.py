@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from glob import glob
 
 import click
 from tuf.api.metadata import Key, Role, Signed
@@ -69,6 +70,22 @@ def _update_signing(obj: Signed | Role, import_data: dict[str, int]):
     obj.unrecognized_fields.pop("x-playground-signing-period", None)
 
     return True
+
+
+def _find_roles(metadata_dir: str) -> list[str]:
+    """Return the roles to import, in order of delegations
+
+    Only metadata in `metadata_dir` itself is considered: the versioned copies
+    under `root_history/` are not roles of their own.
+    """
+    roles = ["root", "targets"]
+    for filename in glob("*.json", root_dir=metadata_dir):
+        rolename = filename[: -len(".json")]
+        if rolename in ["root", "timestamp", "snapshot", "targets"]:
+            continue
+        roles.append(rolename)
+
+    return roles
 
 
 def _update_keys(keys: dict[str, Key], import_data: dict[str, str]):
@@ -138,17 +155,7 @@ def import_repo(verbose: int, push: bool, event_name: str, import_file: str | No
     with signing_event(event_name, user_config) as repo:
         ok = True
         # handle root and all target files, in order of delegations
-        roles = ["root", "targets"]
-        for _, _, filenames in os.walk(f"{toplevel}/metadata"):
-            for filename in filenames:
-                if not filename.endswith(".json"):
-                    continue
-                rolename = filename[: -len(".json")]
-                if rolename in ["root", "timestamp", "snapshot", "targets"]:
-                    continue
-                roles.append(rolename)
-
-        for rolename in roles:
+        for rolename in _find_roles(f"{toplevel}/metadata"):
             if rolename not in import_data:
                 import_data[rolename] = {}
 

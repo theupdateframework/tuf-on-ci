@@ -13,6 +13,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum, unique
+from glob import glob
 
 import click
 from pkcs11.exceptions import UserNotLoggedIn
@@ -88,12 +89,7 @@ def blue(text: str) -> str:
 def _find_changed_roles(known_good_dir: str, signing_event_dir: str) -> list[str]:
     """Return list of roles that exist and have changed in this signing event"""
 
-    files = []
-    for _, _, filenames in os.walk(signing_event_dir):
-        for filename in filenames:
-            if filename.endswith(".json"):
-                files.append(filename)
-
+    files = glob("*.json", root_dir=signing_event_dir)
     changed_roles = []
     for fname in files:
         if not os.path.exists(f"{known_good_dir}/{fname}") or not filecmp.cmp(
