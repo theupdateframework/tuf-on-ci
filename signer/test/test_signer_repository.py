@@ -1,9 +1,12 @@
+import os
 import unittest
+from tempfile import TemporaryDirectory
 
 from securesystemslib.signer import SSlibKey
 
 from tuf_on_ci_sign._signer_repository import (
     SignerRepository,
+    _find_changed_roles,
     build_paths,
     set_key_field,
 )
@@ -122,3 +125,36 @@ class TestDelegationStatusLines(unittest.TestCase):
         lines = self._repo(mutate)._delegation_status_lines("root")
 
         self.assertFalse([line for line in lines if "Modified" in line])
+
+
+class TestFindChangedRoles(unittest.TestCase):
+    """Test which roles a signing event is considered to have changed"""
+
+    def _dirs(self, *paths: str) -> tuple[str, str]:
+        """Return a known-good and a signing event dir holding `paths`"""
+        dirs = []
+        for _ in range(2):
+            temp_dir = TemporaryDirectory()
+            self.addCleanup(temp_dir.cleanup)
+            for path in paths:
+                full_path = os.path.join(temp_dir.name, path)
+                os.makedirs(os.path.dirname(full_path), exist_ok=True)
+                with open(full_path, "w") as f:
+                    f.write("{}")
+            dirs.append(temp_dir.name)
+
+        return dirs[0], dirs[1]
+
+    def test_identical_dirs_have_no_changed_roles(self):
+        known_good, signing_event = self._dirs(
+            "root.json", "targets.json", "root_history/1.root.json"
+        )
+
+        self.assertEqual(_find_changed_roles(known_good, signing_event), [])
+
+    def test_changed_role_is_reported(self):
+        known_good, signing_event = self._dirs("root.json", "targets.json")
+        with open(os.path.join(signing_event, "targets.json"), "w") as f:
+            f.write('{"changed": true}')
+
+        self.assertEqual(_find_changed_roles(known_good, signing_event), ["targets"])
