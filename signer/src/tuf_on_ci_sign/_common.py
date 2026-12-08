@@ -20,18 +20,9 @@ from platformdirs import user_cache_dir
 from securesystemslib.signer import HSMSigner, Key, SigstoreSigner, TKeySigner
 
 from tuf_on_ci_sign._signer_repository import SignerRepository
-from tuf_on_ci_sign._user import User
+from tuf_on_ci_sign._user import PIV_SLOTS, User
 
 logger = logging.getLogger(__name__)
-
-# Mapping from YubiKey PIV slot name to PKCS#11 CKA_ID used by libykcs11
-PIV_SLOTS: dict[str, int] = {
-    "9a": 1,
-    "9c": 2,
-    "9d": 3,
-    # "9e": 4, # excluded as Pin policy is NEVER by default
-    **{f"{slot:02x}": i for i, slot in enumerate(range(0x82, 0x96), start=5)},
-}
 
 
 def _parse_piv_slot(value: str) -> int:

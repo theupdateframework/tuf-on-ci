@@ -131,7 +131,9 @@ class TestUser(unittest.TestCase):
             user = User(inifile)
             self.assertEqual(user.pykcs11lib, mock_pkcs11lib)
 
-    def test_signing_keys(self):
+    @unittest.mock.patch("click.prompt", return_value=True)
+    @unittest.mock.patch("securesystemslib.signer.HSMSigner.import_")
+    def test_signing_keys(self, mock_import, _mock_prompt):
         with TemporaryDirectory() as tempdir:
             inifile = os.path.join(tempdir, ".tuf-on-ci-sign.ini")
             statefile = os.path.join(tempdir, "signing-keys.ini")
@@ -151,23 +153,81 @@ class TestUser(unittest.TestCase):
             # Cache the signer
             user.set_signer(HSM_KEY, hsm_signer)
 
-            # If the signing key is not configured, we expect a generic HSM signer
-            # and it should be saved to the machine state file
+            # If the signing key is not configured, probe PIV slots (9c first)
+            # and save the matched URI to the machine state file
+            mock_import.return_value = (
+                "hsm:2?label=YubiKey+PIV+%2315835999",
+                NONCONFIGURED_KEY,
+            )
             other_signer = user.get_signer(NONCONFIGURED_KEY)
             self.assertIsInstance(other_signer, HSMSigner)
+            mock_import.assert_called_once_with(hsm_keyid=2)
             self.assertEqual(
-                user._app_data["signing-keys"][NONCONFIGURED_KEY.keyid], "hsm:"
+                user._app_data["signing-keys"][NONCONFIGURED_KEY.keyid],
+                "hsm:2?label=YubiKey+PIV+%2315835999",
             )
 
             # verify it was written to state file by reloading
             user3 = User(inifile, data_path=statefile)
             self.assertEqual(
-                user3._app_data["signing-keys"][NONCONFIGURED_KEY.keyid], "hsm:"
+                user3._app_data["signing-keys"][NONCONFIGURED_KEY.keyid],
+                "hsm:2?label=YubiKey+PIV+%2315835999",
             )
 
             # another lookup should return same instance
             second_hsm_signer = user.get_signer(HSM_KEY)
             self.assertIs(hsm_signer, second_hsm_signer)
+
+    @unittest.mock.patch("click.prompt", return_value=True)
+    @unittest.mock.patch("securesystemslib.signer.HSMSigner.import_")
+    def test_hsm_recovery(self, mock_import, _mock_prompt):
+        with TemporaryDirectory() as tempdir:
+            inifile = os.path.join(tempdir, ".tuf-on-ci-sign.ini")
+            with open(inifile, "w") as f:
+                f.write(WITH_PYKCS11LIB)
+
+            # 1. Key is in slot 9a (keyid 1) while 9c (keyid 2) holds a different key
+            statefile = os.path.join(tempdir, "state_9a.ini")
+            mock_import.side_effect = [
+                ("hsm:2?label=YubiKey+PIV+%2315835999", HSM_KEY),
+                ("hsm:1?label=YubiKey+PIV+%2315835999", NONCONFIGURED_KEY),
+            ]
+            user = User(inifile, data_path=statefile)
+            signer = user.get_signer(NONCONFIGURED_KEY)
+            self.assertIsInstance(signer, HSMSigner)
+            self.assertEqual(signer.hsm_keyid, 1)
+            self.assertEqual(
+                mock_import.call_args_list,
+                [unittest.mock.call(hsm_keyid=2), unittest.mock.call(hsm_keyid=1)],
+            )
+            self.assertEqual(
+                user._app_data["signing-keys"][NONCONFIGURED_KEY.keyid],
+                "hsm:1?label=YubiKey+PIV+%2315835999",
+            )
+
+            # 2. No matching key in any slot: raises ClickException and does not poison state
+            statefile_miss = os.path.join(tempdir, "state_miss.ini")
+            mock_import.reset_mock()
+            mock_import.side_effect = ValueError(
+                "No keys found unauthenticated and no secrets handler provided"
+            )
+            user_miss = User(inifile, data_path=statefile_miss)
+            with self.assertRaises(click.ClickException):
+                user_miss.get_signer(NONCONFIGURED_KEY)
+            self.assertNotIn(
+                NONCONFIGURED_KEY.keyid, user_miss._app_data["signing-keys"]
+            )
+            self.assertFalse(os.path.exists(statefile_miss))
+
+            # 3. Token-level error fails immediately without probing every slot
+            statefile_notoken = os.path.join(tempdir, "state_notoken.ini")
+            mock_import.reset_mock()
+            mock_import.side_effect = ValueError("No PKCS#11 token found")
+            user_notoken = User(inifile, data_path=statefile_notoken)
+            with self.assertRaises(click.ClickException):
+                user_notoken.get_signer(NONCONFIGURED_KEY)
+            mock_import.assert_called_once_with(hsm_keyid=2)
+            self.assertFalse(os.path.exists(statefile_notoken))
 
     @unittest.mock.patch("click.prompt")
     @unittest.mock.patch("securesystemslib.signer.TKeySigner.import_")
