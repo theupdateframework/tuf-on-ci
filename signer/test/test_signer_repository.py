@@ -127,6 +127,40 @@ class TestDelegationStatusLines(unittest.TestCase):
 
         self.assertFalse([line for line in lines if "Modified" in line])
 
+    def test_rotated_key_is_reported_without_spurious_signer_diff(self):
+        """Rotating a key reports Rotated keys even if signer order changes."""
+
+        def mutate(signed):
+            root_keyids = signed["roles"]["root"]["keyids"]
+            old_kid = root_keyids.pop(0)
+            new_kid = "a" * 64
+            signed["keys"][new_kid] = dict(signed["keys"][old_kid])
+            # Append rotated key at the end to also exercise reordered keyids
+            root_keyids.append(new_kid)
+
+        lines = self._repo(mutate)._delegation_status_lines("root")
+
+        self.assertIn(" * Modified delegation root", lines)
+        self.assertTrue([line for line in lines if "Rotated keys:" in line], lines)
+        self.assertFalse([line for line in lines if "Signers:" in line], lines)
+
+    def test_rotated_online_key_same_provider_is_reported(self):
+        """Rotating an online key within the same KMS provider is reported."""
+
+        def mutate(signed):
+            ts_keyids = signed["roles"]["timestamp"]["keyids"]
+            old_kid = ts_keyids[0]
+            new_kid = "b" * 64
+            signed["keys"][new_kid] = dict(signed["keys"][old_kid])
+            signed["roles"]["timestamp"]["keyids"] = [new_kid]
+            signed["roles"]["snapshot"]["keyids"] = [new_kid]
+
+        lines = self._repo(mutate)._delegation_status_lines("root")
+
+        self.assertIn(" * Modified online delegations timestamp & snapshot", lines)
+        self.assertTrue([line for line in lines if "Rotated keys:" in line], lines)
+        self.assertFalse([line for line in lines if "Signers:" in line], lines)
+
 
 class TestFindChangedRoles(unittest.TestCase):
     """Test which roles a signing event is considered to have changed"""

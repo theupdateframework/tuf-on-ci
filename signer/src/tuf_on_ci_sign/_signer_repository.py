@@ -9,6 +9,7 @@ import filecmp
 import json
 import logging
 import os
+from collections import Counter
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -750,9 +751,8 @@ class SignerRepository(Repository):
             else:
                 title = f"delegation {name}"
 
-            signers = []
-            for key in self._get_keys(name):
-                signers.append(_get_signer_name(key))
+            keys = self._get_keys(name)
+            signers = [_get_signer_name(key) for key in keys]
 
             if name not in old_delegations:
                 output.append(f" * New {title}")
@@ -761,16 +761,17 @@ class SignerRepository(Repository):
                 )
             else:
                 old_role = old_delegations[name]
-                old_signers = []
-                for key in self._get_keys(name, known_good=True):
-                    old_signers.append(_get_signer_name(key))
+                old_keys = self._get_keys(name, known_good=True)
+                old_signers = [_get_signer_name(key) for key in old_keys]
 
                 if role != old_role:
                     output.append(f" * Modified {title}")
                     # Only describe what actually changed. A delegation also
                     # carries the expiry and signing periods, so a change to
                     # those alone used to be reported as a signer change.
-                    if role.threshold != old_role.threshold or signers != old_signers:
+                    if role.threshold != old_role.threshold or Counter(
+                        signers
+                    ) != Counter(old_signers):
                         output.append(
                             f"   * Signers: {role.threshold}/{len(signers)} "
                             f"of {signers}"
@@ -779,6 +780,24 @@ class SignerRepository(Repository):
                             f"     (was: {old_role.threshold}/{len(old_signers)} "
                             f"of {old_signers})"
                         )
+                    old_keyids: dict[str, set[str]] = {}
+                    for key in old_keys:
+                        old_keyids.setdefault(_get_signer_name(key), set()).add(
+                            key.keyid
+                        )
+                    new_keyids: dict[str, set[str]] = {}
+                    for key in keys:
+                        new_keyids.setdefault(_get_signer_name(key), set()).add(
+                            key.keyid
+                        )
+                    rotated = [
+                        signer
+                        for signer in dict.fromkeys(signers)
+                        if signer in old_keyids
+                        and new_keyids[signer] != old_keyids[signer]
+                    ]
+                    if rotated:
+                        output.append(f"   * Rotated keys: {rotated}")
                     for field, label in (
                         ("x-tuf-on-ci-expiry-period", "Expiry period"),
                         ("x-tuf-on-ci-signing-period", "Signing period"),
