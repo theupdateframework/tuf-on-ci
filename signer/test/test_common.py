@@ -58,12 +58,11 @@ class TestPivSlotPrompt(unittest.TestCase):
         self.assertEqual(_parse_piv_slot("9a"), 1)
         self.assertEqual(_parse_piv_slot("9C"), 2)
         self.assertEqual(_parse_piv_slot(" 9d "), 3)
-        self.assertEqual(_parse_piv_slot("9e"), 4)
         self.assertEqual(_parse_piv_slot("82"), 5)
         self.assertEqual(_parse_piv_slot("95"), 24)
 
     def test_parse_piv_slot_invalid(self):
-        for bad in ("", "1", "81", "96", "9b", "9f", "f9", "xyz"):
+        for bad in ("", "1", "81", "96", "9b", "9e", "9f", "f9", "xyz"):
             with self.assertRaises(click.BadParameter):
                 _parse_piv_slot(bad)
 

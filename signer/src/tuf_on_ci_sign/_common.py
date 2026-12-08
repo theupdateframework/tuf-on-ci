@@ -29,7 +29,7 @@ PIV_SLOTS: dict[str, int] = {
     "9a": 1,
     "9c": 2,
     "9d": 3,
-    "9e": 4,
+    # "9e": 4, # excluded as Pin policy is NEVER by default
     **{f"{slot:02x}": i for i, slot in enumerate(range(0x82, 0x96), start=5)},
 }
 
@@ -39,7 +39,7 @@ def _parse_piv_slot(value: str) -> int:
     if slot in PIV_SLOTS:
         return PIV_SLOTS[slot]
     raise click.BadParameter(
-        f"Unsupported PIV slot '{value}' (expected 9a, 9c, 9d, 9e, or 82-95)"
+        f"Unsupported PIV slot '{value}' (expected 9a, 9c, 9d, or 82-95)"
     )
 
 
@@ -100,7 +100,7 @@ def get_signing_key_input() -> tuple[Key, str]:
             show_default=False,
         )
         hsm_keyid: int = click.prompt(
-            bold("Enter PIV slot (9a, 9c, 9d, 9e, or 82-95)"),
+            bold("Enter PIV slot (9a, 9c, 9d, or 82-95)"),
             default="9c",
             value_proc=_parse_piv_slot,
         )
