@@ -9,6 +9,7 @@ import filecmp
 import json
 import logging
 import os
+from collections import Counter
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -512,14 +513,31 @@ class SignerRepository(Repository):
 
         return OfflineConfig(signers, threshold, expiry, signing)
 
+    def get_active_signers(self, rolename: str) -> list[str]:
+        """Return offline signers that currently have a key in the role."""
+        return [
+            key.unrecognized_fields[TAG_KEYOWNER]
+            for key in self._get_keys(rolename)
+            if TAG_KEYOWNER in key.unrecognized_fields
+        ]
+
     def set_role_config(
-        self, rolename: str, config: OfflineConfig, signing_key: Key | None
+        self,
+        rolename: str,
+        config: OfflineConfig,
+        signing_key: Key | None,
+        rotate_signers: list[str] | None = None,
     ):
         """Store delegation & role configuration in metadata.
 
-        signing_key is only used if user is configured as signer"""
+        signing_key is only used if user is configured as signer.
+        rotate_signers lists existing signers whose keys should be revoked and
+        re-invited.
+        """
         if rolename in ["timestamp", "snapshot"]:
             raise ValueError("online roles not supported")
+
+        rotate_set = set(rotate_signers or [])
 
         # Remove invites for the role
         new_invites = {}
@@ -541,11 +559,12 @@ class SignerRepository(Repository):
                 # key is known
                 continue
 
-            # Does signer already have a key?
+            # Does signer already have a key (that is not being rotated)?
             is_signer = False
-            for key in self._get_keys(rolename):
-                if signer == get_signer(key):
-                    is_signer = True
+            if signer not in rotate_set:
+                for key in self._get_keys(rolename):
+                    if signer == get_signer(key):
+                        is_signer = True
 
             # If signer does not have key, add invitation
             if not is_signer:
@@ -559,6 +578,7 @@ class SignerRepository(Repository):
         else:
             delegator_cm = self.edit_targets()
 
+        key_revoked = False
         with delegator_cm as delegator:
             changed = False
             try:
@@ -583,12 +603,13 @@ class SignerRepository(Repository):
             for keyid in keyids:
                 key = delegator.get_key(keyid)
                 key_owner = get_signer(key)
-                if key_owner in config.signers:
+                if key_owner in config.signers and key_owner not in rotate_set:
                     # signer is still a signer
                     config.signers.remove(key.unrecognized_fields[TAG_KEYOWNER])
                 else:
-                    # signer was removed
+                    # signer was removed or key is being rotated
                     delegator.revoke_key(keyid, rolename)
+                    key_revoked = True
                     changed = True
 
             # Add user themselves
@@ -625,11 +646,17 @@ class SignerRepository(Repository):
                 # Exit the edit-contextmanager without saving if no changes were done
                 raise AbortEdit(f"No changes to delegator of {rolename}")
 
-        # Modify the role itself
+        # Modify the role itself (also bump version when a delegated role key
+        # is revoked so consistent-snapshot metadata is not modified in place)
+        bump_role = key_revoked and rolename != "root"
         with self.edit(rolename) as signed:
             expiry = signed.unrecognized_fields.get("x-tuf-on-ci-expiry-period")
             signing = signed.unrecognized_fields.get("x-tuf-on-ci-signing-period")
-            if expiry == config.expiry_period and signing == config.signing_period:
+            if (
+                expiry == config.expiry_period
+                and signing == config.signing_period
+                and not bump_role
+            ):
                 raise AbortEdit(f"No changes to {rolename}")
 
             signed.unrecognized_fields["x-tuf-on-ci-expiry-period"] = (
@@ -724,9 +751,8 @@ class SignerRepository(Repository):
             else:
                 title = f"delegation {name}"
 
-            signers = []
-            for key in self._get_keys(name):
-                signers.append(_get_signer_name(key))
+            keys = self._get_keys(name)
+            signers = [_get_signer_name(key) for key in keys]
 
             if name not in old_delegations:
                 output.append(f" * New {title}")
@@ -735,16 +761,17 @@ class SignerRepository(Repository):
                 )
             else:
                 old_role = old_delegations[name]
-                old_signers = []
-                for key in self._get_keys(name, known_good=True):
-                    old_signers.append(_get_signer_name(key))
+                old_keys = self._get_keys(name, known_good=True)
+                old_signers = [_get_signer_name(key) for key in old_keys]
 
                 if role != old_role:
                     output.append(f" * Modified {title}")
                     # Only describe what actually changed. A delegation also
                     # carries the expiry and signing periods, so a change to
                     # those alone used to be reported as a signer change.
-                    if role.threshold != old_role.threshold or signers != old_signers:
+                    if role.threshold != old_role.threshold or Counter(
+                        signers
+                    ) != Counter(old_signers):
                         output.append(
                             f"   * Signers: {role.threshold}/{len(signers)} "
                             f"of {signers}"
@@ -753,6 +780,24 @@ class SignerRepository(Repository):
                             f"     (was: {old_role.threshold}/{len(old_signers)} "
                             f"of {old_signers})"
                         )
+                    old_keyids: dict[str, set[str]] = {}
+                    for key in old_keys:
+                        old_keyids.setdefault(_get_signer_name(key), set()).add(
+                            key.keyid
+                        )
+                    new_keyids: dict[str, set[str]] = {}
+                    for key in keys:
+                        new_keyids.setdefault(_get_signer_name(key), set()).add(
+                            key.keyid
+                        )
+                    rotated = [
+                        signer
+                        for signer in dict.fromkeys(signers)
+                        if signer in old_keyids
+                        and new_keyids[signer] != old_keyids[signer]
+                    ]
+                    if rotated:
+                        output.append(f"   * Rotated keys: {rotated}")
                     for field, label in (
                         ("x-tuf-on-ci-expiry-period", "Expiry period"),
                         ("x-tuf-on-ci-signing-period", "Signing period"),

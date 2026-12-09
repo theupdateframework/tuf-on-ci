@@ -7,9 +7,17 @@ from configparser import ConfigParser
 
 import click
 from platformdirs import user_data_dir
-from securesystemslib.signer import Key, Signer, TKeySigner
+from securesystemslib.signer import HSMSigner, Key, Signer, TKeySigner
 
 logger = logging.getLogger(__name__)
+
+# Mapping from YubiKey PIV slot name to PKCS#11 CKA_ID used by libykcs11.
+# Includes the standard Digital Signature slot (9c) and retired slots (82-95);
+# excludes 9a (auth), 9d (key management), and 9e (PIN policy NEVER by default).
+PIV_SLOTS: dict[str, int] = {
+    "9c": 2,
+    **{f"{slot:02x}": i for i, slot in enumerate(range(0x82, 0x96), start=5)},
+}
 
 # some known locations where we might find libykcs11.
 # These should all be _system_ locations (not user writable)
@@ -88,7 +96,7 @@ class User:
         * remaining keys without config:
           * ml-dsa keys, we assume TKey and attempt re-config
           * sigstore keys, a Signer is automatically created
-          * any remaining keys, HSM is assumed and a signer is created
+          * any remaining keys, HSM PIV slots are probed for a matching public key
         """
 
         def get_secret(secret: str) -> str:
@@ -147,17 +155,53 @@ class User:
                 default=True,
                 show_default=False,
             )
+        elif key.keytype == "sigstore-oidc":
+            uri = "sigstore:?ambient=false"
         else:
-            # backwards compatibility for users without keys in config file:
-            # assume anything that is not signed with sigstore is signed with HSM
-            if key.keytype == "sigstore-oidc":
-                uri = "sigstore:?ambient=false"
-            else:
-                uri = "hsm:"
+            uri = self._recover_hsm_uri(key)
 
         signer = Signer.from_priv_key_uri(uri, key, get_secret)
         self.save_signing_key_uri(key.keyid, uri)
         return signer
+
+    def _recover_hsm_uri(self, key: Key) -> str:
+        """Probe HSM PIV slots to recover the URI for an unconfigured key."""
+        click.echo(
+            f"No HSM configuration found for key {key.keyid} ({key.scheme}). "
+            "Attempting to recreate configuration..."
+        )
+        click.prompt(
+            bold("Please insert your Yubikey and press enter"),
+            default=True,
+            show_default=False,
+        )
+
+        for slot, hsm_keyid in PIV_SLOTS.items():
+            try:
+                uri, imported_key = HSMSigner.import_(hsm_keyid=hsm_keyid)
+            except ValueError as e:
+                msg = str(e)
+                if (
+                    "No PKCS#11 token found" in msg
+                    or "Multiple PKCS#11 tokens found" in msg
+                    or "PYKCS11LIB" in msg
+                ):
+                    raise click.ClickException(f"Failed to read HW key: {e}") from e
+                logger.debug("PIV slot %s (keyid %d): %s", slot, hsm_keyid, e)
+                continue
+            except Exception as e:
+                raise click.ClickException(f"Failed to read HW key: {e}") from e
+
+            if imported_key.keyval == key.keyval:
+                logger.debug("Matched key %s in PIV slot %s", key.keyid, slot)
+                return uri
+
+        raise click.ClickException(
+            f"No matching HSM key found for {key.keyid} in PIV slots "
+            "(9c or 82-95). Check that the right Yubikey is inserted, "
+            "or configure the key URI under [signing-keys] in "
+            f"{self._config_path}."
+        )
 
     def set_signer(self, key: Key, signer: Signer) -> None:
         """Cache a signer for a keyid

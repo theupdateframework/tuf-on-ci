@@ -52,8 +52,11 @@ logger = logging.getLogger(__name__)
 def _get_offline_input(
     role: str,
     config: OfflineConfig,
-) -> tuple[OfflineConfig, Key | None]:
+    active_signers: list[str] | None = None,
+) -> tuple[OfflineConfig, Key | None, list[str]]:
     config = copy.deepcopy(config)
+    active_set = set(active_signers or [])
+    rotate_signers: list[str] = []
     click.echo(f"\nConfiguring role {role}")
     username_re = re.compile("^\\@[0-9a-zA-Z\\-]+$")
 
@@ -76,8 +79,34 @@ def _get_offline_input(
 
         return signers
 
+    def verify_rotate_signers(response: str) -> list[str]:
+        response = response.strip().strip("[]").strip()
+        if not response or response.lower() == "none":
+            return []
+
+        eligible_by_lower = {s.lower(): s for s in eligible_to_rotate}
+        selected: list[str] = []
+        for raw in response.split(","):
+            s = raw.strip().lower()
+            if not s:
+                continue
+            if not s.startswith("@"):
+                s = f"@{s}"
+            if s not in eligible_by_lower:
+                raise click.BadParameter(f"{s} does not have a key to rotate")
+            canonical = eligible_by_lower[s]
+            if canonical not in selected:
+                selected.append(canonical)
+
+        return selected
+
     online_key = None
     while True:
+        eligible_to_rotate = (
+            []
+            if online_key is not None
+            else [s for s in config.signers if s in active_set]
+        )
         click.echo(
             f" 1. Configure signers: [{', '.join(config.signers)}], "
             f"requiring {config.threshold} signatures"
@@ -86,9 +115,16 @@ def _get_offline_input(
             f" 2. Configure expiry: Role expires in {config.expiry_period} days, "
             f"re-signing starts {config.signing_period} days before expiry"
         )
+        max_choice = 2
+        if eligible_to_rotate:
+            rotate_label = (
+                f"[{', '.join(rotate_signers)}]" if rotate_signers else "none"
+            )
+            click.echo(f" 3. Rotate signer keys: {rotate_label}")
+            max_choice = 3
         choice = click.prompt(
             bold("Please choose an option or press enter to continue"),
-            type=click.IntRange(0, 2),
+            type=click.IntRange(0, max_choice),
             default=0,
             show_default=False,
         )
@@ -112,6 +148,7 @@ def _get_offline_input(
                 )
 
                 if signer_choice == 1:
+                    online_key = None
                     config.signers = click.prompt(
                         bold(f"Please enter list of {role} signers"),
                         default=", ".join(config.signers),
@@ -124,6 +161,11 @@ def _get_offline_input(
                     online_key = _collect_online_key(user_config)
                     uri = online_key.unrecognized_fields[TAG_ONLINE_URI]
                     config.signers = [uri]
+
+            if online_key is not None:
+                rotate_signers = []
+            else:
+                rotate_signers = [s for s in rotate_signers if s in config.signers]
 
             if len(config.signers) == 1:
                 config.threshold = 1
@@ -146,7 +188,19 @@ def _get_offline_input(
                 default=config.signing_period,
             )
 
-    return (config, online_key)
+        elif choice == 3:
+            default_rotate = (
+                ", ".join(rotate_signers)
+                if rotate_signers
+                else ", ".join(eligible_to_rotate)
+            )
+            rotate_signers = click.prompt(
+                bold(f"Please enter {role} signers to rotate keys for (or 'none')"),
+                default=default_rotate,
+                value_proc=verify_rotate_signers,
+            )
+
+    return (config, online_key, rotate_signers)
 
 
 def _sigstore_import(pull_remote: str) -> Key:
@@ -305,10 +359,10 @@ def _collect_key_scheme() -> str:
 def _init_repository(repo: SignerRepository) -> bool:
     click.echo("Creating a new TUF-on-CI repository")
 
-    root_config, _ = _get_offline_input(
+    root_config, _, _ = _get_offline_input(
         "root", OfflineConfig([repo.user.name], 1, 365, 60)
     )
-    targets_config, _ = _get_offline_input("targets", deepcopy(root_config))
+    targets_config, _, _ = _get_offline_input("targets", deepcopy(root_config))
 
     # As default we offer sigstore online key(s)
     keys = _sigstore_import(repo.user.pull_remote)
@@ -347,28 +401,35 @@ def _update_online_roles(repo: SignerRepository) -> bool:
 
 def _update_offline_role(repo: SignerRepository, role: str) -> bool:
     config = repo.get_role_config(role)
+    active_signers: list[str] = []
     online_key = None
+    rotate_signers: list[str] = []
     if not config:
         # Non existent role
         click.echo(f"Creating a new delegation for {role}")
-        new_config, online_key = _get_offline_input(
+        new_config, online_key, rotate_signers = _get_offline_input(
             role, OfflineConfig([repo.user.name], 1, 365, 60)
         )
     else:
         click.echo(f"Modifying delegation for {role}")
-        new_config, online_key = _get_offline_input(role, config)
-        if new_config == config:
+        active_signers = repo.get_active_signers(role)
+        new_config, online_key, rotate_signers = _get_offline_input(
+            role, config, active_signers
+        )
+        if new_config == config and not rotate_signers:
             return False
 
     key = None
     uri = None
     if online_key is None:
-        if repo.user.name in new_config.signers:
+        if repo.user.name in new_config.signers and (
+            repo.user.name not in active_signers or repo.user.name in rotate_signers
+        ):
             key, uri = get_signing_key_input()
     else:
         key = online_key
 
-    repo.set_role_config(role, new_config, key)
+    repo.set_role_config(role, new_config, key, rotate_signers=rotate_signers)
     if key and uri:
         repo.user.save_signing_key_uri(key.keyid, uri)
     return True
