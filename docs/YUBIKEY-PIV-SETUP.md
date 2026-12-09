@@ -65,11 +65,18 @@ ykman piv access change-management-key --algorithm aes256 --protect
 
 ### Generate Digital Signature Certificate
 
-Generate a key in the signature slot (PIV slot 9c). The following generates a self-signed certificate.
+Generate a key in a slot of your choice: "9c" is the typical signature slot but all of [9a, 9c, 9d, 82-95] are usable. The following commands generate a self-signed certificate.
 
 ```shell
-ykman piv keys generate -a eccp256 9c pub.pem
-ykman piv certificates generate 9c --subject subject-field-value pub.pem
+SLOT=9c
+SUBJECT=my-name-or-github-handle
+ykman piv keys generate \
+   --algorithm eccp384 \
+   --pin-policy always \
+   --touch-policy always \
+   $SLOT pub.pem
+
+ykman piv certificates generate $SLOT --subject $SUBJECT pub.pem
 ```
 
 It is recommended to use your GitHub handle as the `--subject` parameter value.
