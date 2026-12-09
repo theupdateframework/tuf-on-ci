@@ -12,12 +12,10 @@ from securesystemslib.signer import HSMSigner, Key, Signer, TKeySigner
 logger = logging.getLogger(__name__)
 
 # Mapping from YubiKey PIV slot name to PKCS#11 CKA_ID used by libykcs11.
-# Ordered with default signature slot 9c first for probing.
+# Includes the standard Digital Signature slot (9c) and retired slots (82-95);
+# excludes 9a (auth), 9d (key management), and 9e (PIN policy NEVER by default).
 PIV_SLOTS: dict[str, int] = {
     "9c": 2,
-    "9a": 1,
-    "9d": 3,
-    # "9e": 4, # excluded as Pin policy is NEVER by default
     **{f"{slot:02x}": i for i, slot in enumerate(range(0x82, 0x96), start=5)},
 }
 
@@ -200,7 +198,7 @@ class User:
 
         raise click.ClickException(
             f"No matching HSM key found for {key.keyid} in PIV slots "
-            "(9a, 9c, 9d, 82-95). Check that the right Yubikey is inserted, "
+            "(9c or 82-95). Check that the right Yubikey is inserted, "
             "or configure the key URI under [signing-keys] in "
             f"{self._config_path}."
         )

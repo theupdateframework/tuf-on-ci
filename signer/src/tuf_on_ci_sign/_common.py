@@ -29,9 +29,7 @@ def _parse_piv_slot(value: str) -> int:
     slot = value.strip().lower()
     if slot in PIV_SLOTS:
         return PIV_SLOTS[slot]
-    raise click.BadParameter(
-        f"Unsupported PIV slot '{value}' (expected 9a, 9c, 9d, or 82-95)"
-    )
+    raise click.BadParameter(f"Unsupported PIV slot '{value}' (expected 9c or 82-95)")
 
 
 @contextmanager
@@ -91,7 +89,7 @@ def get_signing_key_input() -> tuple[Key, str]:
             show_default=False,
         )
         hsm_keyid: int = click.prompt(
-            bold("Enter PIV slot (9a, 9c, 9d, or 82-95)"),
+            bold("Enter PIV slot (9c or 82-95)"),
             default="9c",
             value_proc=_parse_piv_slot,
         )

@@ -55,14 +55,13 @@ class TestPivSlotPrompt(unittest.TestCase):
     """Test YubiKey PIV slot parsing and interactive selection."""
 
     def test_parse_piv_slot_valid(self):
-        self.assertEqual(_parse_piv_slot("9a"), 1)
-        self.assertEqual(_parse_piv_slot("9C"), 2)
-        self.assertEqual(_parse_piv_slot(" 9d "), 3)
+        self.assertEqual(_parse_piv_slot("9c"), 2)
+        self.assertEqual(_parse_piv_slot(" 9C "), 2)
         self.assertEqual(_parse_piv_slot("82"), 5)
         self.assertEqual(_parse_piv_slot("95"), 24)
 
     def test_parse_piv_slot_invalid(self):
-        for bad in ("", "1", "81", "96", "9b", "9e", "9f", "f9", "xyz"):
+        for bad in ("", "1", "81", "96", "9a", "9b", "9d", "9e", "9f", "f9", "xyz"):
             with self.assertRaises(click.BadParameter):
                 _parse_piv_slot(bad)
 
@@ -84,17 +83,17 @@ class TestPivSlotPrompt(unittest.TestCase):
     @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_")
     def test_get_signing_key_input_custom_slot(self, mock_import):
         fake_key = SSlibKey("id", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk"})
-        mock_import.return_value = ("hsm:1", fake_key)
+        mock_import.return_value = ("hsm:5", fake_key)
 
         @click.command()
         def cmd():
             key, uri = get_signing_key_input()
             click.echo(f"{uri}:{key.keyid}")
 
-        result = CliRunner().invoke(cmd, input="2\n\n9a\n")
+        result = CliRunner().invoke(cmd, input="2\n\n82\n")
         self.assertEqual(result.exit_code, 0, result.output)
-        mock_import.assert_called_once_with(hsm_keyid=1)
-        self.assertIn("hsm:1:id", result.output)
+        mock_import.assert_called_once_with(hsm_keyid=5)
+        self.assertIn("hsm:5:id", result.output)
 
 
 if __name__ == "__main__":

@@ -186,23 +186,23 @@ class TestUser(unittest.TestCase):
             with open(inifile, "w") as f:
                 f.write(WITH_PYKCS11LIB)
 
-            # 1. Key is in slot 9a (keyid 1) while 9c (keyid 2) holds a different key
-            statefile = os.path.join(tempdir, "state_9a.ini")
+            # 1. Key is in slot 82 (keyid 5) while 9c (keyid 2) holds a different key
+            statefile = os.path.join(tempdir, "state_82.ini")
             mock_import.side_effect = [
                 ("hsm:2?label=YubiKey+PIV+%2315835999", HSM_KEY),
-                ("hsm:1?label=YubiKey+PIV+%2315835999", NONCONFIGURED_KEY),
+                ("hsm:5?label=YubiKey+PIV+%2315835999", NONCONFIGURED_KEY),
             ]
             user = User(inifile, data_path=statefile)
             signer = user.get_signer(NONCONFIGURED_KEY)
             self.assertIsInstance(signer, HSMSigner)
-            self.assertEqual(signer.hsm_keyid, 1)
+            self.assertEqual(signer.hsm_keyid, 5)
             self.assertEqual(
                 mock_import.call_args_list,
-                [unittest.mock.call(hsm_keyid=2), unittest.mock.call(hsm_keyid=1)],
+                [unittest.mock.call(hsm_keyid=2), unittest.mock.call(hsm_keyid=5)],
             )
             self.assertEqual(
                 user._app_data["signing-keys"][NONCONFIGURED_KEY.keyid],
-                "hsm:1?label=YubiKey+PIV+%2315835999",
+                "hsm:5?label=YubiKey+PIV+%2315835999",
             )
 
             # 2. No matching key in any slot: raises ClickException and does not poison state

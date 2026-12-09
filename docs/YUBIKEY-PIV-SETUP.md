@@ -65,23 +65,17 @@ ykman piv access change-management-key --algorithm aes256 --protect
 
 ### Generate Digital Signature Certificate
 
-Generate a key in a slot of your choice: "9c" is the typical signature slot but all of [9a, 9c, 9d, 82-95] are usable. The following commands generate a self-signed certificate.
+Generate a key in a slot of your choice: "9c" is the typical signature slot but 82-95 are also usable. The following commands generate a self-signed certificate.
 
 ```shell
 SLOT=9c
+ALGO=eccp384
 SUBJECT=my-name-or-github-handle
-ykman piv keys generate \
-   --algorithm eccp384 \
-   --pin-policy always \
-   --touch-policy always \
-   $SLOT pub.pem
 
+ykman piv keys generate --algorithm $ALGO --pin-policy always --touch-policy always $SLOT pub.pem
 ykman piv certificates generate $SLOT --subject $SUBJECT pub.pem
 ```
 
-It is recommended to use your GitHub handle as the `--subject` parameter value.
-
-> [!NOTE]
-> The tuf-on-ci-delegate sign/init command currently requires the key type to be eccp256.
+It is recommended to use your GitHub handle as the `--subject` parameter value. Note that only ECDSA algorithms (eccp256, eccp384) are supported.
 
 After generating the digital signature certificate, continue the TUF-on-CI [signer setup process](SIGNER-SETUP.md).
