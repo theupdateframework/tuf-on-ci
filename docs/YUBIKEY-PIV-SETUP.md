@@ -65,12 +65,20 @@ ykman piv access change-management-key --algorithm aes256 --protect
 
 ### Generate Digital Signature Certificate
 
-Generate a key in a slot of your choice: "9c" is the typical signature slot but 82-95 are also usable. The following commands generate a self-signed certificate.
+Check existing signing certificates
+```shell
+ykman piv info
+```
+
+> [!CAUTION]
+> Generating a certificate will overwrite an existing certificate in the same slot
+
+Generate a signing certificate in a slot of your choice: "9c" is the typical signature slot but 82-95 are also usable.
 
 ```shell
-SLOT=9c
+SLOT=<any of 9c, 82-95>
 ALGO=eccp384
-SUBJECT=my-name-or-github-handle
+SUBJECT=<name-or-github-handle>
 
 ykman piv keys generate --algorithm $ALGO --pin-policy always --touch-policy always $SLOT pub.pem
 ykman piv certificates generate $SLOT --subject $SUBJECT pub.pem
