@@ -2,8 +2,25 @@
 
 ## Unreleased
 
+## v0.22.0
+
+### Added
+
 * Support GitHub App authentication instead of long-lived token `TUF_ON_CI_TOKEN`
-  (this is purely a documentation & template workflow change)
+  (this is purely a documentation & template workflow change) (#864, #865)
+* signer: Support rotating offline signer keys in `tuf-on-ci-delegate` and
+  report rotated keys in delegation status output (#899)
+* signer: Support selecting a YubiKey PIV slot when configuring a
+  signing key (#899)
+
+### Fixed
+
+* signer: Fix metadata scanning so versioned root copies in `root_history/` are
+  not treated as roles during import or when detecting changed roles (#897)
+* signer: Fix parsing repository names from git remote URLs without a `.git`
+  suffix (#873)
+* repo: Fix push error handling in signing events so only pushes rejected because
+  the remote is ahead are skipped (#887)
 
 Updating a repository from 0.21 does not require changes in GitHub workflow files.
 However, users are adviced to switch to the new GitHub App authentication mechanism
