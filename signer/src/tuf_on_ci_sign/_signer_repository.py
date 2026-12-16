@@ -605,7 +605,7 @@ class SignerRepository(Repository):
                 key_owner = get_signer(key)
                 if key_owner in config.signers and key_owner not in rotate_set:
                     # signer is still a signer
-                    config.signers.remove(key.unrecognized_fields[TAG_KEYOWNER])
+                    config.signers.remove(key_owner)
                 else:
                     # signer was removed or key is being rotated
                     delegator.revoke_key(keyid, rolename)

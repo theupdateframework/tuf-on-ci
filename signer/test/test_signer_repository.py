@@ -374,3 +374,66 @@ class TestRotateSigners(unittest.TestCase):
 
         self.assertEqual(repo.root().version, 2)
         self.assertEqual(repo.targets().version, 8)
+
+
+class TestOnlineDelegation(unittest.TestCase):
+    """Test SignerRepository.set_role_config() on a delegation with an online key"""
+
+    URI = "envvar:LOCAL_TESTING_KEY"
+
+    def _make_repo(self) -> SignerRepository:
+        from types import SimpleNamespace
+
+        from tuf.api.metadata import Metadata, Root, Targets
+
+        prev_dir = TemporaryDirectory()
+        cur_dir = TemporaryDirectory()
+        self.addCleanup(prev_dir.cleanup)
+        self.addCleanup(cur_dir.cleanup)
+
+        key = SSlibKey(
+            "tmp",
+            "ed25519",
+            "ed25519",
+            {"public": "online-pub"},
+            unrecognized_fields={},
+        )
+        set_key_field(key, "online-uri", self.URI)
+        self.keyid = key.keyid
+
+        root = Root(version=1)
+        root.unrecognized_fields["x-tuf-on-ci-expiry-period"] = 365
+        root.unrecognized_fields["x-tuf-on-ci-signing-period"] = 60
+        root.add_key(key, "targets")
+
+        targets = Targets(version=1)
+        targets.unrecognized_fields["x-tuf-on-ci-expiry-period"] = 365
+        targets.unrecognized_fields["x-tuf-on-ci-signing-period"] = 60
+
+        root_bytes = Metadata(root).to_bytes()
+        targets_bytes = Metadata(targets).to_bytes()
+        for d in (prev_dir.name, cur_dir.name):
+            with open(os.path.join(d, "root.json"), "wb") as f:
+                f.write(root_bytes)
+            with open(os.path.join(d, "targets.json"), "wb") as f:
+                f.write(targets_bytes)
+
+        user = SimpleNamespace(name="@maint")
+        return SignerRepository(cur_dir.name, prev_dir.name, user)  # type: ignore[arg-type]
+
+    def test_expiry_change_keeps_online_key(self):
+        """Changing the expiry period of an online delegation keeps the key."""
+        repo = self._make_repo()
+
+        config = repo.get_role_config("targets")
+        assert config is not None
+        self.assertEqual(config.signers, [self.URI])
+
+        config.expiry_period = 100
+        repo.set_role_config("targets", config, None)
+
+        targets = repo.targets()
+        self.assertEqual(targets.unrecognized_fields["x-tuf-on-ci-expiry-period"], 100)
+        # The online key is still the only targets key, and was not re-invited
+        self.assertEqual(repo.root().roles["targets"].keyids, [self.keyid])
+        self.assertEqual(repo._invites, {})
