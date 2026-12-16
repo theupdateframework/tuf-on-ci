@@ -471,3 +471,84 @@ class TestRotateSigners(unittest.TestCase):
 
         self.assertNotIn("targets", alice_repo.unsigned)
         self.assertEqual(alice_repo.waiting_for_invites(), {"targets": ["@carol"]})
+
+    def test_root_only_blocked_on_invites_is_no_action(self):
+        """Re-opening when only a blocked role changed must report NO_ACTION."""
+        from types import SimpleNamespace
+
+        repo = self._make_repo("@alice", ["@alice", "@bob"], threshold=2)
+        cfg = repo.get_role_config("root")
+        assert cfg is not None
+        repo.set_role_config(
+            "root",
+            cfg,
+            self._make_key(None, "new-alice-pub"),
+            rotate_signers=["@alice", "@bob"],
+        )
+
+        alice_rerun = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(alice_rerun.state, SignerState.NO_ACTION)
+        self.assertEqual(alice_rerun.unsigned, set())
+        self.assertEqual(alice_rerun.waiting_for_invites(), {"root": ["@bob"]})
+
+    def test_adding_invite_without_delegator_change_prunes_unsigned(self):
+        """Adding an invite whose delegator edit aborts must prune self.unsigned."""
+        from types import SimpleNamespace
+
+        repo = self._make_repo_with_targets("@alice", ["@alice"], threshold=1)
+        # Modify root expiry so root is in self.unsigned on reopen
+        root_cfg = repo.get_role_config("root")
+        assert root_cfg is not None
+        root_cfg.expiry_period = 300
+        repo.set_role_config("root", root_cfg, None)
+
+        alice_repo = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(alice_repo.unsigned, {"root"})
+
+        # Add @bob to targets without changing threshold: edit_root() aborts
+        targets_cfg = alice_repo.get_role_config("targets")
+        assert targets_cfg is not None
+        targets_cfg.signers.append("@bob")
+        alice_repo.set_role_config("targets", targets_cfg, None)
+
+        self.assertEqual(alice_repo.unsigned, set())
+        self.assertEqual(alice_repo.waiting_for_invites(), {"root": ["@bob"]})
+
+    def test_adding_signer_without_delegator_change_reports_waiting(self):
+        """Adding a signer with unchanged threshold still reports waiting delegator."""
+        from types import SimpleNamespace
+
+        repo = self._make_repo_with_targets("@alice", ["@alice"], threshold=1)
+        targets_cfg = repo.get_role_config("targets")
+        assert targets_cfg is not None
+        targets_cfg.signers.append("@bob")
+        repo.set_role_config("targets", targets_cfg, None)
+
+        # Neither root.json nor targets.json changed on disk
+        self.assertEqual(_find_changed_roles(repo._prev_dir, repo._dir), [])
+        self.assertEqual(repo.unsigned, set())
+        self.assertEqual(repo.waiting_for_invites(), {"root": ["@bob"]})
+
+        alice_rerun = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(alice_rerun.state, SignerState.NO_ACTION)
+        self.assertEqual(alice_rerun.unsigned, set())
+        self.assertEqual(alice_rerun.waiting_for_invites(), {"root": ["@bob"]})
+
+        maint_rerun = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@maint"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(maint_rerun.waiting_for_invites(), {})

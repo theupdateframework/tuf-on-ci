@@ -180,6 +180,8 @@ class SignerRepository(Repository):
         self, rolename: str, md: Metadata | None = None
     ) -> list[str]:
         """Return invitees with open invitations to delegations of `rolename`."""
+        if not self._invites:
+            return []
         if md is None:
             md = self.open(rolename)
         delegated = set(self._get_delegated_rolenames(md))
@@ -190,16 +192,31 @@ class SignerRepository(Repository):
         ]
 
     def waiting_for_invites(self) -> dict[str, list[str]]:
-        """Return changed roles needing user's signature that are blocked on invites.
+        """Return roles the user signs that are blocked on open delegation invites.
 
         Maps rolename to the list of invitees with open delegation invitations.
         """
+        if not self._invites:
+            return {}
+
         waiting: dict[str, list[str]] = {}
-        for rolename in _find_changed_roles(self._prev_dir, self._dir):
-            if rolename in self.unsigned or rolename in self.invites:
+        for rolename in ("root", "targets"):
+            if (
+                rolename in self.unsigned
+                or rolename in self.invites
+                or not os.path.exists(self._get_filename(rolename))
+            ):
                 continue
             invitees = self.open_delegation_invites(rolename)
-            if invitees and self._user_signature_needed(rolename):
+            if not invitees:
+                continue
+            keys = self._get_keys(rolename)
+            if rolename == "root":
+                keys = [*keys, *self._get_keys(rolename, True)]
+            if any(
+                key.unrecognized_fields.get(TAG_KEYOWNER) == self.user.name
+                for key in keys
+            ):
                 waiting[rolename] = invitees
         return waiting
 
@@ -672,6 +689,11 @@ class SignerRepository(Repository):
             if not changed:
                 # Exit the edit-contextmanager without saving if no changes were done
                 raise AbortEdit(f"No changes to delegator of {rolename}")
+
+        # Prune roles now blocked by open invites (e.g. if delegator edit aborted)
+        self.unsigned = {
+            r for r in self.unsigned if not self.open_delegation_invites(r)
+        }
 
         # Modify the role itself (also bump version when a delegated role key
         # is revoked so consistent-snapshot metadata is not modified in place)
