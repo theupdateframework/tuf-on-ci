@@ -491,6 +491,11 @@ def delegate(
                 git_expect(
                     ["commit", "-m", f"Signed by {user_config.name}", "--signoff"]
                 )
+            for rolename, invitees in repo.waiting_for_invites().items():
+                click.echo(
+                    f"Role {rolename} cannot be signed yet: waiting for open "
+                    f"invitation(s) ({', '.join(invitees)})."
+                )
             if push:
                 push_changes(user_config, event_name, msg)
             else:

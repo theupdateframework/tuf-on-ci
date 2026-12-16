@@ -7,6 +7,7 @@ from securesystemslib.signer import SSlibKey
 from tuf_on_ci_sign._signer_repository import (
     OfflineConfig,
     SignerRepository,
+    SignerState,
     _find_changed_roles,
     build_paths,
     set_key_field,
@@ -374,3 +375,99 @@ class TestRotateSigners(unittest.TestCase):
 
         self.assertEqual(repo.root().version, 2)
         self.assertEqual(repo.targets().version, 8)
+
+    def test_root_not_requested_to_sign_while_other_invites_open(self):
+        """Re-opening the repo while other invitees remain must not ask to sign root."""
+        from types import SimpleNamespace
+
+        # Start a rotation of both root and targets as a non-signer maintainer
+        repo = self._make_repo_with_targets("@maint", ["@alice", "@bob"], threshold=2)
+        for role in ("root", "targets"):
+            cfg = repo.get_role_config(role)
+            assert cfg is not None
+            repo.set_role_config(role, cfg, None, rotate_signers=["@alice", "@bob"])
+
+        # @alice accepts her invites for root and targets
+        alice_repo = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(alice_repo.state, SignerState.INVITED)
+        new_alice = self._make_key(None, "new-alice-pub")
+        for role in alice_repo.invites.copy():
+            cfg = alice_repo.get_role_config(role)
+            assert cfg is not None
+            alice_repo.set_role_config(role, cfg, new_alice)
+
+        # targets can be signed immediately, root is waiting on @bob
+        self.assertEqual(alice_repo.unsigned, {"targets"})
+        self.assertEqual(alice_repo.waiting_for_invites(), {"root": ["@bob"]})
+
+        # Simulate @alice re-running tuf-on-ci-sign before @bob accepts:
+        # root must still not be offered for signing (only targets if unsigned)
+        alice_rerun = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(alice_rerun.unsigned, {"targets"})
+        self.assertNotIn("root", alice_rerun.unsigned)
+        self.assertEqual(alice_rerun.waiting_for_invites(), {"root": ["@bob"]})
+
+        # Non-signer should not see root listed as waiting for their signature
+        maint_rerun = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@maint"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(maint_rerun.state, SignerState.NO_ACTION)
+        self.assertEqual(maint_rerun.waiting_for_invites(), {})
+
+        # Once @bob accepts, root becomes signable for @alice
+        bob_repo = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@bob"),  # type: ignore[arg-type]
+        )
+        new_bob = self._make_key(None, "new-bob-pub")
+        for role in bob_repo.invites.copy():
+            cfg = bob_repo.get_role_config(role)
+            assert cfg is not None
+            bob_repo.set_role_config(role, cfg, new_bob)
+
+        self.assertEqual(bob_repo.unsigned, {"root", "targets"})
+        self.assertEqual(bob_repo.waiting_for_invites(), {})
+
+        alice_after_bob = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(alice_after_bob.state, SignerState.SIGNATURE_NEEDED)
+        self.assertEqual(alice_after_bob.unsigned, {"root", "targets"})
+        self.assertEqual(alice_after_bob.waiting_for_invites(), {})
+
+    def test_accepting_targets_invite_blocked_by_delegated_role_invite(self):
+        """Do not mark targets unsigned while a delegated sub-role has open invites."""
+        from types import SimpleNamespace
+
+        repo = self._make_repo_with_targets("@maint", ["@alice"], threshold=1)
+        # Create a delegated role under targets with an open invite for @carol
+        repo.set_role_config("subrole", OfflineConfig(["@carol"], 1, 365, 60), None)
+        # Also rotate @alice on targets
+        targets_cfg = repo.get_role_config("targets")
+        assert targets_cfg is not None
+        repo.set_role_config("targets", targets_cfg, None, rotate_signers=["@alice"])
+
+        alice_repo = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        cfg = alice_repo.get_role_config("targets")
+        assert cfg is not None
+        alice_repo.set_role_config("targets", cfg, self._make_key(None, "new-alice"))
+
+        self.assertNotIn("targets", alice_repo.unsigned)
+        self.assertEqual(alice_repo.waiting_for_invites(), {"targets": ["@carol"]})

@@ -69,6 +69,13 @@ def sign(verbose: int, push: bool, event_name: str):
         else:
             raise NotImplementedError
 
+        if repo.state != SignerState.UNINITIALIZED:
+            for rolename, invitees in repo.waiting_for_invites().items():
+                click.echo(
+                    f"Role {rolename} cannot be signed yet: waiting for open "
+                    f"invitation(s) ({', '.join(invitees)})."
+                )
+
         if change_status:
             git_expect(["add", "metadata"])
             git_expect(["commit", "-m", change_status, "--signoff"])
