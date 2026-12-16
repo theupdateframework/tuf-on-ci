@@ -151,7 +151,11 @@ class SignerRepository(Repository):
         # Figure out needed signatures
         self.unsigned = set()
         for rolename in _find_changed_roles(self._prev_dir, self._dir):
-            if self._user_signature_needed(rolename) and rolename not in self.invites:
+            if (
+                self._user_signature_needed(rolename)
+                and rolename not in self.invites
+                and not self.open_delegation_invites(rolename)
+            ):
                 self.unsigned.add(rolename)
 
         # Find current state
@@ -171,6 +175,50 @@ class SignerRepository(Repository):
             return self._invites[self.user.name]
         except KeyError:
             return []
+
+    def open_delegation_invites(
+        self, rolename: str, md: Metadata | None = None
+    ) -> list[str]:
+        """Return invitees with open invitations to delegations of `rolename`."""
+        if not self._invites:
+            return []
+        if md is None:
+            md = self.open(rolename)
+        delegated = set(self._get_delegated_rolenames(md))
+        return [
+            invitee
+            for invitee, invited_roles in self._invites.items()
+            if any(invited_role in delegated for invited_role in invited_roles)
+        ]
+
+    def waiting_for_invites(self) -> dict[str, list[str]]:
+        """Return roles the user signs that are blocked on open delegation invites.
+
+        Maps rolename to the list of invitees with open delegation invitations.
+        """
+        if not self._invites:
+            return {}
+
+        waiting: dict[str, list[str]] = {}
+        for rolename in ("root", "targets"):
+            if (
+                rolename in self.unsigned
+                or rolename in self.invites
+                or not os.path.exists(self._get_filename(rolename))
+            ):
+                continue
+            invitees = self.open_delegation_invites(rolename)
+            if not invitees:
+                continue
+            keys = self._get_keys(rolename)
+            if rolename == "root":
+                keys = [*keys, *self._get_keys(rolename, True)]
+            if any(
+                key.unrecognized_fields.get(TAG_KEYOWNER) == self.user.name
+                for key in keys
+            ):
+                waiting[rolename] = invitees
+        return waiting
 
     def _user_signature_needed(self, rolename: str) -> bool:
         """Return true if current role metadata is unsigned by user"""
@@ -360,13 +408,7 @@ class SignerRepository(Repository):
         md.signed.expires = datetime.now(UTC) + timedelta(days=days)
 
         # figure out if there are open invites to delegations of this role
-        open_invites = False
-        delegated = self._get_delegated_rolenames(md)
-        for invited_roles in self._invites.values():
-            for invited_role in invited_roles:
-                if invited_role in delegated:
-                    open_invites = True
-                    break
+        open_invites = bool(self.open_delegation_invites(role, md))
 
         if role == "root":
             # special case: root includes its own signing keys. We want
@@ -625,8 +667,10 @@ class SignerRepository(Repository):
                 if not self._invites[self.user.name]:
                     del self._invites[self.user.name]
 
-                # Add role to unsigned list even if the role itself does not change
-                self.unsigned.add(rolename)
+                # Add role to unsigned list even if the role itself does not change,
+                # unless its own delegations still have open invites
+                if not self.open_delegation_invites(rolename):
+                    self.unsigned.add(rolename)
 
                 changed = True
 
@@ -645,6 +689,11 @@ class SignerRepository(Repository):
             if not changed:
                 # Exit the edit-contextmanager without saving if no changes were done
                 raise AbortEdit(f"No changes to delegator of {rolename}")
+
+        # Prune roles now blocked by open invites (e.g. if delegator edit aborted)
+        self.unsigned = {
+            r for r in self.unsigned if not self.open_delegation_invites(r)
+        }
 
         # Modify the role itself (also bump version when a delegated role key
         # is revoked so consistent-snapshot metadata is not modified in place)
