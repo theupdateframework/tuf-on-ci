@@ -15,6 +15,7 @@ from urllib import parse
 from urllib.request import Request, urlopen
 
 import click
+from keylet import TKeyNotInFirmwareModeError, TKeyUnexpectedAppError
 from packaging.version import Version
 from platformdirs import user_cache_dir
 from securesystemslib.signer import HSMSigner, Key, SigstoreSigner, TKeySigner
@@ -130,6 +131,11 @@ def get_signing_key_input() -> tuple[Key, str]:
             passphrase = None
         try:
             uri, key = TKeySigner.import_(passphrase=passphrase)
+        except (TKeyUnexpectedAppError, TKeyNotInFirmwareModeError) as e:
+            raise click.ClickException(
+                f"Failed to read TKey: {e}. "
+                "Please unplug and re-insert your TKey to reset it, then try again."
+            ) from e
         except Exception as e:
             raise click.ClickException(f"Failed to read TKey: {e}") from e
         click.prompt(

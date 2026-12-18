@@ -6,6 +6,7 @@ import tempfile
 from configparser import ConfigParser
 
 import click
+from keylet import TKeyNotInFirmwareModeError, TKeyUnexpectedAppError
 from platformdirs import user_data_dir
 from securesystemslib.signer import HSMSigner, Key, Signer, TKeySigner
 
@@ -139,6 +140,11 @@ class User:
                 passphrase = None
             try:
                 uri, imported_key = TKeySigner.import_(passphrase=passphrase)
+            except (TKeyUnexpectedAppError, TKeyNotInFirmwareModeError) as e:
+                raise click.ClickException(
+                    f"Failed to read TKey: {e}. "
+                    "Please unplug and re-insert your TKey to reset it, then try again."
+                ) from e
             except Exception as e:
                 raise click.ClickException(f"Failed to read TKey: {e}") from e
 

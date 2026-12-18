@@ -8,6 +8,7 @@ from unittest import mock
 
 import click
 from click.testing import CliRunner
+from keylet import TKeyNotInFirmwareModeError, TKeyUnexpectedAppError
 from securesystemslib.signer import SSlibKey
 
 from tuf_on_ci_sign._common import (
@@ -96,6 +97,21 @@ class TestPivSlotPrompt(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         mock_import.assert_called_once_with(hsm_keyid=5)
         self.assertIn("hsm:5:id", result.output)
+
+    @mock.patch("tuf_on_ci_sign._common.TKeySigner.import_")
+    def test_get_signing_key_input_tkey_replug_hint(self, mock_import):
+        @click.command()
+        def cmd():
+            get_signing_key_input()
+
+        for exc in (
+            TKeyUnexpectedAppError("unknown app"),
+            TKeyNotInFirmwareModeError("not in firmware mode"),
+        ):
+            mock_import.side_effect = exc
+            result = CliRunner().invoke(cmd, input="3\n\n\n")
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("unplug and re-insert your TKey", result.output)
 
 
 class TestSigningEventWorkingTree(unittest.TestCase):
