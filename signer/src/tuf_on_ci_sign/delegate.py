@@ -382,7 +382,7 @@ def _init_repository(repo: SignerRepository) -> bool:
     repo.set_role_config("root", root_config, key)
     repo.set_role_config("targets", targets_config, key)
     repo.set_online_config(online_config)
-    if key and uri:
+    if key and uri and TAG_KEYOWNER in key.unrecognized_fields:
         repo.user.save_signing_key_uri(key.keyid, uri)
     return True
 
@@ -430,7 +430,7 @@ def _update_offline_role(repo: SignerRepository, role: str) -> bool:
         key = online_key
 
     repo.set_role_config(role, new_config, key, rotate_signers=rotate_signers)
-    if key and uri:
+    if key and uri and TAG_KEYOWNER in key.unrecognized_fields:
         repo.user.save_signing_key_uri(key.keyid, uri)
     return True
 

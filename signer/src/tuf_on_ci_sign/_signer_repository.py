@@ -580,6 +580,7 @@ class SignerRepository(Repository):
             raise ValueError("online roles not supported")
 
         rotate_set = set(rotate_signers or [])
+        was_user_invited = rolename in self._invites.get(self.user.name, [])
 
         # Remove invites for the role
         new_invites = {}
@@ -714,6 +715,26 @@ class SignerRepository(Repository):
             signed.unrecognized_fields["x-tuf-on-ci-signing-period"] = (
                 config.signing_period
             )
+
+        # If a stale or cancelled invite was cleared without triggering close(),
+        # re-check whether the role or its delegator now needs the user's signature.
+        delegator_name = "root" if rolename in ["root", "targets"] else "targets"
+        if (
+            was_user_invited
+            and rolename not in self.invites
+            and os.path.exists(self._get_filename(rolename))
+            and self._user_signature_needed(rolename)
+            and not self.open_delegation_invites(rolename)
+        ):
+            self.unsigned.add(rolename)
+
+        if (
+            delegator_name in _find_changed_roles(self._prev_dir, self._dir)
+            and delegator_name not in self.invites
+            and self._user_signature_needed(delegator_name)
+            and not self.open_delegation_invites(delegator_name)
+        ):
+            self.unsigned.add(delegator_name)
 
         state_file_path = os.path.join(self._dir, ".signing-event-state")
         if self._invites:

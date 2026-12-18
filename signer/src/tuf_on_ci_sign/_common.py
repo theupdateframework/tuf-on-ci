@@ -15,6 +15,7 @@ from urllib import parse
 from urllib.request import Request, urlopen
 
 import click
+from keylet import TKeyNotInFirmwareModeError, TKeyUnexpectedAppError
 from packaging.version import Version
 from platformdirs import user_cache_dir
 from securesystemslib.signer import HSMSigner, Key, SigstoreSigner, TKeySigner
@@ -32,9 +33,25 @@ def _parse_piv_slot(value: str) -> int:
     raise click.BadParameter(f"Unsupported PIV slot '{value}' (expected 9c or 82-95)")
 
 
+def _cleanup_metadata(toplevel: str) -> None:
+    """Discard uncommitted changes and untracked files under metadata/."""
+    if not git(["-C", toplevel, "status", "--porcelain", "--", "metadata"]):
+        return
+    git(["-C", toplevel, "reset", "--quiet", "HEAD", "--", "metadata"])
+    if git(["-C", toplevel, "ls-tree", "HEAD", "--", "metadata"]):
+        git(["-C", toplevel, "checkout", "HEAD", "--", "metadata"])
+    git(["-C", toplevel, "clean", "-fd", "--", "metadata"])
+
+
 @contextmanager
 def signing_event(name: str, config: User) -> Generator[SignerRepository, None, None]:
     toplevel = git(["rev-parse", "--show-toplevel"])
+
+    if git(["-C", toplevel, "status", "--porcelain", "--", "metadata"]):
+        raise click.ClickException(
+            "Uncommitted changes found in metadata/. "
+            "Please commit, stash, or discard them before continuing."
+        )
 
     # PKCS#11 (Yubikey support) needs the module path
     # TODO: if config is not set, complain/ask the user?
@@ -62,6 +79,7 @@ def signing_event(name: str, config: User) -> Generator[SignerRepository, None, 
             click.echo(bold_blue(f"Signing event {name} (commit {event_sha[:7]})"))
             yield SignerRepository(metadata_dir, base_metadata_dir, config)
     finally:
+        _cleanup_metadata(toplevel)
         # go back to original branch
         git_expect(["checkout", "-"])
 
@@ -103,16 +121,33 @@ def get_signing_key_input() -> tuple[Key, str]:
             default=True,
             show_default=False,
         )
-        passphrase: str | None = click.prompt(
-            bold("Enter TKey passphrase (press Enter for none)"),
-            hide_input=True,
-            default="",
-            show_default=False,
-        )
-        if passphrase == "":
-            passphrase = None
+        click.echo("TKey derives your signing key from the passphrase you use.")
+        while True:
+            passphrase: str | None = click.prompt(
+                bold("Choose TKey passphrase (press Enter for none)"),
+                hide_input=True,
+                default="",
+                show_default=False,
+            )
+            if passphrase == "":
+                passphrase = None
+                break
+            confirm = click.prompt(
+                bold("Confirm TKey passphrase"),
+                hide_input=True,
+                default="",
+                show_default=False,
+            )
+            if passphrase == confirm:
+                break
+            click.echo("Passphrases do not match, please try again.")
         try:
             uri, key = TKeySigner.import_(passphrase=passphrase)
+        except (TKeyUnexpectedAppError, TKeyNotInFirmwareModeError) as e:
+            raise click.ClickException(
+                f"Failed to read TKey: {e}. "
+                "Please unplug and re-insert your TKey to reset it, then try again."
+            ) from e
         except Exception as e:
             raise click.ClickException(f"Failed to read TKey: {e}") from e
         click.prompt(

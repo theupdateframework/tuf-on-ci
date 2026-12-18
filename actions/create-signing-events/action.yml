@@ -52,11 +52,11 @@ runs:
         github-token: ${{ inputs.token }}
         script: |
           console.log('Dispatching events: ', process.env.EVENTS)
-          process.env.EVENTS.trim().split(' ').forEach(event => {
-            github.rest.actions.createWorkflowDispatch({
+          for (const event of process.env.EVENTS.trim().split(/\s+/)) {
+            await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'signing-event.yml',
               ref: event,
             })
-          })
+          }
