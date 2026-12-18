@@ -32,9 +32,25 @@ def _parse_piv_slot(value: str) -> int:
     raise click.BadParameter(f"Unsupported PIV slot '{value}' (expected 9c or 82-95)")
 
 
+def _cleanup_metadata(toplevel: str) -> None:
+    """Discard uncommitted changes and untracked files under metadata/."""
+    if not git(["-C", toplevel, "status", "--porcelain", "--", "metadata"]):
+        return
+    git(["-C", toplevel, "reset", "--quiet", "HEAD", "--", "metadata"])
+    if git(["-C", toplevel, "ls-tree", "HEAD", "--", "metadata"]):
+        git(["-C", toplevel, "checkout", "HEAD", "--", "metadata"])
+    git(["-C", toplevel, "clean", "-fd", "--", "metadata"])
+
+
 @contextmanager
 def signing_event(name: str, config: User) -> Generator[SignerRepository, None, None]:
     toplevel = git(["rev-parse", "--show-toplevel"])
+
+    if git(["-C", toplevel, "status", "--porcelain", "--", "metadata"]):
+        raise click.ClickException(
+            "Uncommitted changes found in metadata/. "
+            "Please commit, stash, or discard them before continuing."
+        )
 
     # PKCS#11 (Yubikey support) needs the module path
     # TODO: if config is not set, complain/ask the user?
@@ -62,6 +78,7 @@ def signing_event(name: str, config: User) -> Generator[SignerRepository, None, 
             click.echo(bold_blue(f"Signing event {name} (commit {event_sha[:7]})"))
             yield SignerRepository(metadata_dir, base_metadata_dir, config)
     finally:
+        _cleanup_metadata(toplevel)
         # go back to original branch
         git_expect(["checkout", "-"])
 
