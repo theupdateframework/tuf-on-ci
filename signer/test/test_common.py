@@ -113,6 +113,39 @@ class TestPivSlotPrompt(unittest.TestCase):
             self.assertNotEqual(result.exit_code, 0)
             self.assertIn("unplug and re-insert your TKey", result.output)
 
+    @mock.patch("tuf_on_ci_sign._common.TKeySigner.import_")
+    def test_get_signing_key_input_tkey_no_passphrase_skips_confirm(self, mock_import):
+        fake_key = SSlibKey("id", "ml-dsa", "ml-dsa-44/1", {"public": "pk"})
+        mock_import.return_value = ("tkey:?digest=7c75714", fake_key)
+
+        @click.command()
+        def cmd():
+            key, uri = get_signing_key_input()
+            click.echo(f"{uri}:{key.keyid}")
+
+        result = CliRunner().invoke(cmd, input="3\n\n\n\n")
+        self.assertEqual(result.exit_code, 0, result.output)
+        mock_import.assert_called_once_with(passphrase=None)
+        self.assertNotIn("Confirm TKey passphrase", result.output)
+        self.assertIn("tkey:?digest=7c75714:id", result.output)
+
+    @mock.patch("tuf_on_ci_sign._common.TKeySigner.import_")
+    def test_get_signing_key_input_tkey_passphrase_confirmation(self, mock_import):
+        fake_key = SSlibKey("id", "ml-dsa", "ml-dsa-44/1", {"public": "pk"})
+        mock_import.return_value = ("tkey:?digest=7c75714&passphrase=true", fake_key)
+
+        @click.command()
+        def cmd():
+            key, uri = get_signing_key_input()
+            click.echo(f"{uri}:{key.keyid}")
+
+        # First attempt mismatches, second attempt matches, final Enter after replug
+        result = CliRunner().invoke(cmd, input="3\n\nsecret\ntypo\nsecret\nsecret\n\n")
+        self.assertEqual(result.exit_code, 0, result.output)
+        mock_import.assert_called_once_with(passphrase="secret")  # noqa: S106
+        self.assertIn("Passphrases do not match", result.output)
+        self.assertIn("tkey:?digest=7c75714&passphrase=true:id", result.output)
+
 
 class TestSigningEventWorkingTree(unittest.TestCase):
     """Test dirty-metadata guard and failure rollback in signing_event()."""

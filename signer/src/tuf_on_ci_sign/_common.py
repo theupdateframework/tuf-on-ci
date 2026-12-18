@@ -121,14 +121,26 @@ def get_signing_key_input() -> tuple[Key, str]:
             default=True,
             show_default=False,
         )
-        passphrase: str | None = click.prompt(
-            bold("Enter TKey passphrase (press Enter for none)"),
-            hide_input=True,
-            default="",
-            show_default=False,
-        )
-        if passphrase == "":
-            passphrase = None
+        click.echo("TKey derives your signing key from the passphrase you use.")
+        while True:
+            passphrase: str | None = click.prompt(
+                bold("Choose TKey passphrase (press Enter for none)"),
+                hide_input=True,
+                default="",
+                show_default=False,
+            )
+            if passphrase == "":
+                passphrase = None
+                break
+            confirm = click.prompt(
+                bold("Confirm TKey passphrase"),
+                hide_input=True,
+                default="",
+                show_default=False,
+            )
+            if passphrase == confirm:
+                break
+            click.echo("Passphrases do not match, please try again.")
         try:
             uri, key = TKeySigner.import_(passphrase=passphrase)
         except (TKeyUnexpectedAppError, TKeyNotInFirmwareModeError) as e:
