@@ -6,6 +6,7 @@
 2. Update version numbers in
   * `signer/src/tuf_on_ci_sign/__init__.py` and `repo/src/tuf_on_ci/_version.py`
   * `signer/pyproject.toml` and `repo/pyproject.toml` (these are needed until uv_build supports dynamic versions)
+  * `uv.lock` (by running `uv lock`)
 3. Create a PR with the updated CHANGELOG and version bumps.
 4. Once the PR is merged, create a signed tag for the version number on the merge commit
   `git tag --sign vA.B.C -m "vA.B.C"`

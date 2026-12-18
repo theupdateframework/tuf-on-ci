@@ -31,7 +31,7 @@ jobs:
       - name: Update uv.lock
         id: update
         run: |
-          uv lock --upgrade --exclude-newer "7 days"
+          uv lock --upgrade
           if git diff --quiet; then
             echo "No dependency updates."
             echo "updated=false" >> $GITHUB_OUTPUT
