@@ -14,7 +14,7 @@ from tuf_on_ci_sign._common import (
     push_changes,
     signing_event,
 )
-from tuf_on_ci_sign._signer_repository import SignerState
+from tuf_on_ci_sign._signer_repository import TAG_KEYOWNER, SignerState
 from tuf_on_ci_sign._user import User
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,8 @@ def sign(verbose: int, push: bool, event_name: str):
                 role_config = repo.get_role_config(rolename)
                 assert role_config
                 repo.set_role_config(rolename, role_config, key)
-            user_config.save_signing_key_uri(key.keyid, uri)
+            if TAG_KEYOWNER in key.unrecognized_fields:
+                user_config.save_signing_key_uri(key.keyid, uri)
 
             # Sign everything
             if repo.unsigned:

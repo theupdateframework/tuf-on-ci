@@ -552,3 +552,83 @@ class TestRotateSigners(unittest.TestCase):
             SimpleNamespace(name="@maint"),  # type: ignore[arg-type]
         )
         self.assertEqual(maint_rerun.waiting_for_invites(), {})
+
+    def test_stale_invites_preserve_unsigned_roles(self):
+        """Clearing stale invites when user's key is already present still signs."""
+        import json
+        from types import SimpleNamespace
+
+        repo = self._make_repo_with_targets("@alice", ["@alice"], threshold=1)
+        # Invite @bob to root and targets
+        for role in ("root", "targets"):
+            cfg = repo.get_role_config(role)
+            assert cfg is not None
+            cfg.signers.append("@bob")
+            repo.set_role_config(role, cfg, None)
+
+        # Simulate a prior partial run: @bob's key is already in root.json (v2,
+        # unsigned) for both root and targets, while .signing-event-state still
+        # lists @bob's invites and targets.json is unchanged.
+        bob_repo_run1 = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@bob"),  # type: ignore[arg-type]
+        )
+        bob_key_run1 = self._make_key(None, "bob-pub")
+        for role in bob_repo_run1.invites.copy():
+            cfg = bob_repo_run1.get_role_config(role)
+            assert cfg is not None
+            bob_repo_run1.set_role_config(role, cfg, bob_key_run1)
+
+        # Re-introduce stale .signing-event-state
+        with open(os.path.join(repo._dir, ".signing-event-state"), "w") as f:
+            json.dump({"invites": {"@bob": ["root", "targets"]}}, f)
+
+        bob_repo_run2 = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@bob"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(bob_repo_run2.state, SignerState.INVITED)
+        self.assertEqual(bob_repo_run2.unsigned, set())
+
+        fresh_key = self._make_key(None, "bob-pub")
+        for role in bob_repo_run2.invites.copy():
+            cfg = bob_repo_run2.get_role_config(role)
+            assert cfg is not None
+            bob_repo_run2.set_role_config(role, cfg, fresh_key)
+
+        self.assertEqual(bob_repo_run2._invites, {})
+        self.assertEqual(bob_repo_run2.unsigned, {"root", "targets"})
+        self.assertNotIn("x-tuf-on-ci-keyowner", fresh_key.unrecognized_fields)
+
+    def test_cancelling_invite_unblocks_modified_delegator(self):
+        """Removing a blocking invite via set_role_config unblocks delegator signing."""
+        from types import SimpleNamespace
+
+        repo = self._make_repo_with_targets("@alice", ["@alice"], threshold=1)
+        root_cfg = repo.get_role_config("root")
+        assert root_cfg is not None
+        root_cfg.expiry_period = 300
+        repo.set_role_config("root", root_cfg, None)
+
+        targets_cfg = repo.get_role_config("targets")
+        assert targets_cfg is not None
+        targets_cfg.signers.append("@bob")
+        repo.set_role_config("targets", targets_cfg, None)
+
+        alice_repo = SignerRepository(
+            repo._dir,
+            repo._prev_dir,
+            SimpleNamespace(name="@alice"),  # type: ignore[arg-type]
+        )
+        self.assertEqual(alice_repo.unsigned, set())
+
+        # Remove @bob from targets without changing threshold (edit_root aborts)
+        targets_cfg2 = alice_repo.get_role_config("targets")
+        assert targets_cfg2 is not None
+        targets_cfg2.signers.remove("@bob")
+        alice_repo.set_role_config("targets", targets_cfg2, None)
+
+        self.assertEqual(alice_repo.unsigned, {"root"})
+        self.assertEqual(alice_repo.waiting_for_invites(), {})
