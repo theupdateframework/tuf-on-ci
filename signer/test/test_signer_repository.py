@@ -552,3 +552,164 @@ class TestRotateSigners(unittest.TestCase):
             SimpleNamespace(name="@maint"),  # type: ignore[arg-type]
         )
         self.assertEqual(maint_rerun.waiting_for_invites(), {})
+
+
+class TestSignUXAndRetry(unittest.TestCase):
+    """Test signing role/key announcements, ordering, and HSM retry prompts."""
+
+    def _make_rotated_root_repo(self):
+        from unittest import mock
+
+        from securesystemslib.signer import CryptoSigner
+        from tuf.api.metadata import Metadata, Root
+
+        prev_dir = TemporaryDirectory()
+        cur_dir = TemporaryDirectory()
+        self.addCleanup(prev_dir.cleanup)
+        self.addCleanup(cur_dir.cleanup)
+
+        old_crypto = CryptoSigner.generate_ecdsa()
+        new_crypto = CryptoSigner.generate_ecdsa()
+        old_key = old_crypto.public_key
+        new_key = new_crypto.public_key
+        set_key_field(old_key, "keyowner", "@alice")
+        set_key_field(new_key, "keyowner", "@alice")
+
+        root = Root(version=1)
+        root.unrecognized_fields["x-tuf-on-ci-expiry-period"] = 365
+        root.unrecognized_fields["x-tuf-on-ci-signing-period"] = 60
+        root.roles["root"].threshold = 1
+        root.add_key(old_key, "root")
+        md_bytes = Metadata(root).to_bytes()
+        for d in (prev_dir.name, cur_dir.name):
+            with open(os.path.join(d, "root.json"), "wb") as f:
+                f.write(md_bytes)
+
+        user = mock.MagicMock()
+        user.name = "@alice"
+        repo = SignerRepository(cur_dir.name, prev_dir.name, user)
+        repo.set_role_config(
+            "root",
+            OfflineConfig(["@alice"], 1, 365, 60),
+            new_key,
+            rotate_signers=["@alice"],
+        )
+        return repo, user, old_crypto, new_crypto, old_key, new_key
+
+    def test_ordered_unsigned_and_get_user_keys(self):
+        repo, _, _, _, old_key, new_key = self._make_rotated_root_repo()
+        repo.unsigned = {"zrole", "targets", "arole", "root"}
+        self.assertEqual(repo.ordered_unsigned, ["root", "targets", "arole", "zrole"])
+        self.assertEqual([k.keyid for k in repo.get_user_keys("root")], [new_key.keyid])
+        self.assertEqual(
+            [k.keyid for k in repo.get_user_keys("root", known_good=True)],
+            [old_key.keyid],
+        )
+
+    def test_root_rotation_sign_announces_keys_and_prompts_token_swap(self):
+        from unittest import mock
+
+        import click
+        from click.testing import CliRunner
+        from pkcs11.exceptions import PinIncorrect, PinLocked, UserNotLoggedIn
+        from securesystemslib.signer import HSMSigner
+
+        from tuf_on_ci_sign._user import HardwareKeyNotFoundError
+
+        repo, user, old_crypto, new_crypto, old_key, new_key = (
+            self._make_rotated_root_repo()
+        )
+
+        # Build HSMSigner-typed mocks so describe_signer() and HSMSigner
+        # checks exercise the real HSM output and swap-prompt paths.
+        new_signer = mock.MagicMock(
+            spec=HSMSigner,
+            token_label="YubiKey PIV #22222222",  # noqa: S106
+            hsm_keyid=2,
+        )
+        new_signer.sign.side_effect = lambda payload: new_crypto.sign(payload)
+
+        old_signer = mock.MagicMock(
+            spec=HSMSigner,
+            token_label="YubiKey PIV #11111111",  # noqa: S106
+            hsm_keyid=5,
+        )
+        calls = iter(
+            [
+                ValueError(
+                    "No PKCS#11 token found for label YubiKey PIV #11111111 "
+                    "(found: YubiKey PIV #22222222)"
+                ),
+                PinIncorrect("bad pin"),
+                PinLocked("locked"),
+                UserNotLoggedIn("no touch"),
+                None,
+            ]
+        )
+
+        def old_sign(payload):
+            err = next(calls)
+            if err is not None:
+                raise err
+            return old_crypto.sign(payload)
+
+        old_signer.sign.side_effect = old_sign
+
+        # First lookup for old_key raises retryable HardwareKeyNotFoundError
+        old_lookup_failed = False
+
+        def get_signer(key, key_desc=None):
+            nonlocal old_lookup_failed
+            if key.keyid == new_key.keyid:
+                return new_signer
+            if not old_lookup_failed:
+                old_lookup_failed = True
+                raise HardwareKeyNotFoundError(
+                    f"No matching HSM key found for {key_desc} on connected token(s)"
+                )
+            return old_signer
+
+        user.get_signer.side_effect = get_signer
+
+        @click.command()
+        def cmd():
+            repo.sign("root")
+
+        # 5 retries for old_key: HardwareKeyNotFoundError + missing token + PinIncorrect
+        # + PinLocked + UserNotLoggedIn
+        result = CliRunner().invoke(cmd, input="\n\n\n\n\n")
+        self.assertEqual(result.exit_code, 0, result.output)
+
+        self.assertIn(
+            f"Signing root (new key {new_key.keyid[:8]}) with "
+            "YubiKey PIV #22222222, slot 9c",
+            result.output,
+        )
+        self.assertIn(
+            f"Signing root (previous key {old_key.keyid[:8]}) with "
+            "YubiKey PIV #11111111, slot 82",
+            result.output,
+        )
+        self.assertIn(
+            f"No matching HSM key found for previous key {old_key.keyid[:8]}",
+            result.output,
+        )
+        self.assertIn(
+            "No PKCS#11 token found for label YubiKey PIV #11111111 "
+            "(found: YubiKey PIV #22222222)",
+            result.output,
+        )
+        self.assertIn("Incorrect PIN", result.output)
+        self.assertIn("PIN is locked", result.output)
+        self.assertIn(
+            "Required authentication (e.g. touch) did not happen", result.output
+        )
+
+        # Verify both signatures are valid in the written root.json
+        signed_root = repo.open("root")
+        new_key.verify_signature(
+            signed_root.signatures[new_key.keyid], signed_root.signed_bytes
+        )
+        old_key.verify_signature(
+            signed_root.signatures[old_key.keyid], signed_root.signed_bytes
+        )

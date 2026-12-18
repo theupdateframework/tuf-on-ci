@@ -199,9 +199,10 @@ def import_repo(verbose: int, push: bool, event_name: str, import_file: str | No
             )
 
             if repo.unsigned:
-                click.echo(f"Your signature is required for role(s) {repo.unsigned}.")
+                roles = repo.ordered_unsigned
+                click.echo(f"Your signature is required for role(s) {roles}.")
 
-                for rolename in repo.unsigned:
+                for rolename in roles:
                     click.echo(repo.status(rolename))
                     repo.sign(rolename)
 

@@ -10,7 +10,6 @@ from click.testing import CliRunner
 from securesystemslib.signer import SSlibKey
 
 from tuf_on_ci_sign._common import (
-    _parse_piv_slot,
     get_repo_name,
     get_signing_key_input,
     git,
@@ -51,49 +50,132 @@ class TestGetRepoName(unittest.TestCase):
         self.assertEqual(self._with_remote(url), REPO)
 
 
-class TestPivSlotPrompt(unittest.TestCase):
-    """Test YubiKey PIV slot parsing and interactive selection."""
+class TestHsmKeySelection(unittest.TestCase):
+    """Test YubiKey key discovery, filtering, and interactive selection."""
 
-    def test_parse_piv_slot_valid(self):
-        self.assertEqual(_parse_piv_slot("9c"), 2)
-        self.assertEqual(_parse_piv_slot(" 9C "), 2)
-        self.assertEqual(_parse_piv_slot("82"), 5)
-        self.assertEqual(_parse_piv_slot("95"), 24)
-
-    def test_parse_piv_slot_invalid(self):
-        for bad in ("", "1", "81", "96", "9a", "9b", "9d", "9e", "9f", "f9", "xyz"):
-            with self.assertRaises(click.BadParameter):
-                _parse_piv_slot(bad)
-
-    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_")
-    def test_get_signing_key_input_default_slot(self, mock_import):
-        fake_key = SSlibKey("id", "ecdsa", "ecdsa-sha2-nistp256", {"public": "pk"})
-        mock_import.return_value = ("hsm:2", fake_key)
-
+    @staticmethod
+    def _invoke_input(
+        user_input: str,
+        rotated_keys: dict[str, list[SSlibKey]] | None = None,
+    ):
         @click.command()
         def cmd():
-            key, uri = get_signing_key_input()
+            key, uri = get_signing_key_input(
+                rotated_keys=rotated_keys,  # type: ignore[arg-type]
+            )
             click.echo(f"{uri}:{key.keyid}")
 
-        result = CliRunner().invoke(cmd, input="2\n\n\n")
+        return CliRunner().invoke(cmd, input=user_input)
+
+    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_all")
+    def test_single_key_default_selection(self, mock_import_all):
+        fake_key = SSlibKey("id1", "ecdsa", "ecdsa-sha2-nistp256", {"public": "pk1"})
+        mock_import_all.return_value = [
+            ("hsm:2?label=YubiKey+PIV+%2311111111", fake_key)
+        ]
+
+        result = self._invoke_input("2\n\n\n")
         self.assertEqual(result.exit_code, 0, result.output)
-        mock_import.assert_called_once_with(hsm_keyid=2)
-        self.assertIn("hsm:2:id", result.output)
+        mock_import_all.assert_called_once_with()
+        self.assertIn(
+            "YubiKey PIV #11111111, slot 9c (ecdsa-sha2-nistp256)", result.output
+        )
+        self.assertIn("hsm:2?label=YubiKey+PIV+%2311111111:id1", result.output)
 
-    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_")
-    def test_get_signing_key_input_custom_slot(self, mock_import):
-        fake_key = SSlibKey("id", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk"})
-        mock_import.return_value = ("hsm:5", fake_key)
+    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_all")
+    def test_multi_token_selection_and_piv_filtering(self, mock_import_all):
+        auth_key = SSlibKey("auth", "ecdsa", "ecdsa-sha2-nistp256", {"public": "pka"})
+        key1 = SSlibKey("id1", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk1"})
+        key2 = SSlibKey("id2", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk2"})
+        key3 = SSlibKey("id3", "ecdsa", "ecdsa-sha2-nistp256", {"public": "pk3"})
+        mock_import_all.return_value = [
+            ("hsm:1?label=YubiKey+PIV+%2311111111", auth_key),  # slot 9a (skipped)
+            ("hsm:2?label=YubiKey+PIV+%2311111111", key1),  # slot 9c
+            ("hsm:3?label=YubiKey+PIV+%2322222222", auth_key),  # slot 9d (skipped)
+            ("hsm:4?label=YubiKey+PIV+%2322222222", auth_key),  # slot 9e (skipped)
+            ("hsm:2?label=YubiKey+PIV+%2322222222", key2),  # slot 9c
+            ("hsm:5?label=YubiKey+PIV+%2322222222", key3),  # slot 82
+        ]
 
-        @click.command()
-        def cmd():
-            key, uri = get_signing_key_input()
-            click.echo(f"{uri}:{key.keyid}")
-
-        result = CliRunner().invoke(cmd, input="2\n\n82\n")
+        result = self._invoke_input("2\n\n3\n")
         self.assertEqual(result.exit_code, 0, result.output)
-        mock_import.assert_called_once_with(hsm_keyid=5)
-        self.assertIn("hsm:5:id", result.output)
+        self.assertNotIn("keyid 1", result.output)
+        self.assertNotIn("keyid 3", result.output)
+        self.assertNotIn("keyid 4", result.output)
+        self.assertIn(
+            "1. YubiKey PIV #11111111, slot 9c (ecdsa-sha2-nistp384)", result.output
+        )
+        self.assertIn(
+            "2. YubiKey PIV #22222222, slot 9c (ecdsa-sha2-nistp384)", result.output
+        )
+        self.assertIn(
+            "3. YubiKey PIV #22222222, slot 82 (ecdsa-sha2-nistp256)", result.output
+        )
+        self.assertIn("hsm:5?label=YubiKey+PIV+%2322222222:id3", result.output)
+
+    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_all")
+    def test_retries_when_no_token_or_no_usable_slot(self, mock_import_all):
+        auth_key = SSlibKey("auth", "ecdsa", "ecdsa-sha2-nistp256", {"public": "pka"})
+        good_key = SSlibKey("id2", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk2"})
+        mock_import_all.side_effect = [
+            [],
+            [("hsm:1?label=YubiKey+PIV+%2311111111", auth_key)],
+            [("hsm:2?label=YubiKey+PIV+%2322222222", good_key)],
+        ]
+
+        # 2 (yubikey), Enter (no token), Enter (only 9a), Enter (found), Enter (1)
+        result = self._invoke_input("2\n\n\n\n\n")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(mock_import_all.call_count, 3)
+        self.assertIn("No usable PIV signing keys", result.output)
+        self.assertIn("YubiKey PIV #11111111", result.output)
+        self.assertIn("hsm:2?label=YubiKey+PIV+%2322222222:id2", result.output)
+
+    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_all")
+    def test_fatal_pykcs11lib_error_aborts(self, mock_import_all):
+        mock_import_all.side_effect = ValueError(
+            "PYKCS11LIB environment variable must be set"
+        )
+        result = self._invoke_input("2\n\n")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("PYKCS11LIB", result.output)
+
+    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_all")
+    def test_rotation_annotates_existing_key_and_defaults_to_new(self, mock_import_all):
+        old_key = SSlibKey("old", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk-old"})
+        new_key = SSlibKey("new", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk-new"})
+        mock_import_all.return_value = [
+            ("hsm:2?label=YubiKey+PIV+%2311111111", old_key),
+            ("hsm:2?label=YubiKey+PIV+%2322222222", new_key),
+        ]
+
+        # Pressing Enter accepts default (2, skipping the existing root key)
+        result = self._invoke_input("2\n\n\n", rotated_keys={"root": [old_key]})
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("[existing root key]", result.output)
+        self.assertIn("hsm:2?label=YubiKey+PIV+%2322222222:new", result.output)
+
+    @mock.patch("tuf_on_ci_sign._common.HSMSigner.import_all")
+    def test_rotation_same_key_guardrail(self, mock_import_all):
+        old_key = SSlibKey("old", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk-old"})
+        new_key = SSlibKey("new", "ecdsa", "ecdsa-sha2-nistp384", {"public": "pk-new"})
+        mock_import_all.return_value = [
+            ("hsm:2?label=YubiKey+PIV+%2311111111", old_key),
+            ("hsm:2?label=YubiKey+PIV+%2322222222", new_key),
+        ]
+
+        # Pick 1 (old key) -> decline warning ('n') -> re-select 2 (new key)
+        result = self._invoke_input(
+            "2\n\n1\nn\n2\n\n2\n", rotated_keys={"root": [old_key]}
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("identical to your existing key for root", result.output)
+        self.assertIn("hsm:2?label=YubiKey+PIV+%2322222222:new", result.output)
+
+        # Pick 1 (old key) -> confirm warning ('y')
+        result_yes = self._invoke_input("2\n\n1\ny\n", rotated_keys={"root": [old_key]})
+        self.assertEqual(result_yes.exit_code, 0, result_yes.output)
+        self.assertIn("hsm:2?label=YubiKey+PIV+%2311111111:old", result_yes.output)
 
 
 if __name__ == "__main__":

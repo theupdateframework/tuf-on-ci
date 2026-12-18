@@ -3,11 +3,19 @@ import os
 import platform
 import sys
 import tempfile
+from collections.abc import Callable
 from configparser import ConfigParser
+from urllib import parse
 
 import click
 from platformdirs import user_data_dir
-from securesystemslib.signer import HSMSigner, Key, Signer, TKeySigner
+from securesystemslib.signer import (
+    HSMSigner,
+    Key,
+    Signer,
+    SigstoreSigner,
+    TKeySigner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +26,47 @@ PIV_SLOTS: dict[str, int] = {
     "9c": 2,
     **{f"{slot:02x}": i for i, slot in enumerate(range(0x82, 0x96), start=5)},
 }
+PIV_SLOT_FOR_KEYID: dict[int, str] = {v: k for k, v in PIV_SLOTS.items()}
+
+
+class HardwareKeyNotFoundError(Exception):
+    """Raised when the expected hardware signing key is not currently connected."""
+
+
+def parse_hsm_uri(uri: str) -> tuple[int, str | None]:
+    """Return (hsm_keyid, token_label) parsed from an hsm: URI."""
+    parsed = parse.urlparse(uri)
+    if parsed.scheme != HSMSigner.SCHEME:
+        raise ValueError(f"Not an HSM URI: {uri}")
+    keyid = int(parsed.path) if parsed.path else HSMSigner.SCHEME_KEYID
+    label = dict(parse.parse_qsl(parsed.query)).get("label")
+    return keyid, label
+
+
+def format_hsm_key(
+    token_label: str | None, hsm_keyid: int, scheme: str | None = None
+) -> str:
+    """Format a human-readable description for an HSM token and slot."""
+    slot = PIV_SLOT_FOR_KEYID.get(hsm_keyid)
+    slot_str = f"slot {slot}" if slot is not None else f"keyid {hsm_keyid}"
+    base = f"{token_label}, {slot_str}" if token_label else f"HSM ({slot_str})"
+    if scheme:
+        return f"{base} ({scheme})"
+    return base
+
+
+def describe_signer(signer: Signer, key: Key | None = None) -> str:
+    """Return a human-readable description of a signer/device."""
+    if isinstance(signer, HSMSigner):
+        return format_hsm_key(signer.token_label, signer.hsm_keyid)
+    if isinstance(signer, TKeySigner):
+        return "Tillitis TKey"
+    if isinstance(signer, SigstoreSigner):
+        return "Sigstore"
+    if key is not None:
+        return f"{key.keytype} key"
+    return type(signer).__name__
+
 
 # some known locations where we might find libykcs11.
 # These should all be _system_ locations (not user writable)
@@ -86,7 +135,38 @@ class User:
         # signer cache gets populated as they are used the first time
         self._signers: dict[str, Signer] = {}
 
-    def get_signer(self, key: Key) -> Signer:
+    @staticmethod
+    def _make_secrets_handler(
+        slot_hint: str | None = None,
+    ) -> Callable[[str], str]:
+        def get_secret(secret: str) -> str:
+            if slot_hint and secret.startswith("pin"):
+                msg = (
+                    f"Enter {secret} ({slot_hint}) to sign "
+                    "(provide touch/bio authentication if needed)"
+                )
+            else:
+                msg = (
+                    f"Enter {secret} to sign "
+                    "(provide touch/bio authentication if needed)"
+                )
+
+            # special case for tests -- prompt() will lockup trying to hide STDIN:
+            if not sys.stdin.isatty():
+                return sys.stdin.readline().rstrip()
+            return click.prompt(bold(msg), hide_input=True)
+
+        return get_secret
+
+    @staticmethod
+    def _hsm_slot_hint(uri: str) -> str | None:
+        if not uri.startswith(f"{HSMSigner.SCHEME}:"):
+            return None
+        hsm_keyid, _ = parse_hsm_uri(uri)
+        slot = PIV_SLOT_FOR_KEYID.get(hsm_keyid)
+        return f"slot {slot}" if slot is not None else f"keyid {hsm_keyid}"
+
+    def get_signer(self, key: Key, key_desc: str | None = None) -> Signer:
         """Returns a Signer for the given public key
 
         The signer sources are (in order):
@@ -96,32 +176,37 @@ class User:
         * remaining keys without config:
           * ml-dsa keys, we assume TKey and attempt re-config
           * sigstore keys, a Signer is automatically created
-          * any remaining keys, HSM PIV slots are probed for a matching public key
+          * any remaining keys, connected HSM tokens are searched for a matching key
         """
-
-        def get_secret(secret: str) -> str:
-            msg = f"Enter {secret} to sign (provide touch/bio authentication if needed)"
-
-            # special case for tests -- prompt() will lockup trying to hide STDIN:
-            if not sys.stdin.isatty():
-                return sys.stdin.readline().rstrip()
-            return click.prompt(bold(msg), hide_input=True)
-
         if key.keyid in self._signers:
             return self._signers[key.keyid]
+
+        from_cache = False
+        uri: str | None = None
         if "signing-keys" in self._config and key.keyid in self._config["signing-keys"]:
             # Local repository configuration override
             uri = self._config["signing-keys"][key.keyid]
-            return Signer.from_priv_key_uri(uri, key, get_secret)
-        if key.keyid in self._app_data["signing-keys"]:
+        elif key.keyid in self._app_data["signing-keys"]:
             # User cache/state
             uri = self._app_data["signing-keys"][key.keyid]
-            return Signer.from_priv_key_uri(uri, key, get_secret)
+            from_cache = True
+
+        if uri is not None:
+            if uri.startswith(f"{HSMSigner.SCHEME}:"):
+                _, token_label = parse_hsm_uri(uri)
+                if token_label is None:
+                    uri = self._resolve_unlabeled_hsm_uri(
+                        key, uri, from_cache=from_cache, key_desc=key_desc
+                    )
+            return Signer.from_priv_key_uri(
+                uri, key, self._make_secrets_handler(self._hsm_slot_hint(uri))
+            )
 
         # No config found: try to generate it and store in state
         if key.keytype == "ml-dsa":
+            desc = key_desc or f"key {key.keyid}"
             click.echo(
-                f"No TKey configuration found for key {key.keyid}. Attempting to "
+                f"No TKey configuration found for {desc}. Attempting to "
                 "recreate configuration..."
             )
             click.prompt(
@@ -158,49 +243,88 @@ class User:
         elif key.keytype == "sigstore-oidc":
             uri = "sigstore:?ambient=false"
         else:
-            uri = self._recover_hsm_uri(key)
+            uri = self._recover_hsm_uri(key, key_desc=key_desc)
 
-        signer = Signer.from_priv_key_uri(uri, key, get_secret)
+        signer = Signer.from_priv_key_uri(
+            uri, key, self._make_secrets_handler(self._hsm_slot_hint(uri))
+        )
         self.save_signing_key_uri(key.keyid, uri)
         return signer
 
-    def _recover_hsm_uri(self, key: Key) -> str:
-        """Probe HSM PIV slots to recover the URI for an unconfigured key."""
-        click.echo(
-            f"No HSM configuration found for key {key.keyid} ({key.scheme}). "
-            "Attempting to recreate configuration..."
-        )
-        click.prompt(
-            bold("Please insert your Yubikey and press enter"),
-            default=True,
-            show_default=False,
-        )
+    def _resolve_unlabeled_hsm_uri(
+        self,
+        key: Key,
+        uri: str,
+        *,
+        from_cache: bool,
+        key_desc: str | None = None,
+    ) -> str:
+        """Resolve an unlabeled hsm: URI against connected tokens."""
+        desc = key_desc or f"key {key.keyid[:8]}"
+        try:
+            discovered = HSMSigner.import_all()
+        except Exception as e:
+            raise click.ClickException(f"Failed to read HW key: {e}") from e
 
-        for slot, hsm_keyid in PIV_SLOTS.items():
-            try:
-                uri, imported_key = HSMSigner.import_(hsm_keyid=hsm_keyid)
-            except ValueError as e:
-                msg = str(e)
-                if (
-                    "No PKCS#11 token found" in msg
-                    or "Multiple PKCS#11 tokens found" in msg
-                    or "PYKCS11LIB" in msg
-                ):
-                    raise click.ClickException(f"Failed to read HW key: {e}") from e
-                logger.debug("PIV slot %s (keyid %d): %s", slot, hsm_keyid, e)
-                continue
-            except Exception as e:
-                raise click.ClickException(f"Failed to read HW key: {e}") from e
+        if not discovered:
+            # Connected token(s) expose no unauthenticated public keys
+            # (e.g. CKA_PRIVATE=True): fall back to the configured URI.
+            return uri
 
+        for matched_uri, imported_key in discovered:
             if imported_key.keyval == key.keyval:
-                logger.debug("Matched key %s in PIV slot %s", key.keyid, slot)
+                if from_cache and matched_uri != uri:
+                    logger.debug(
+                        "Upgrading cached HSM URI for %s to %s", key.keyid, matched_uri
+                    )
+                    self.save_signing_key_uri(key.keyid, matched_uri)
+                return matched_uri
+
+        tokens = list(
+            dict.fromkeys(
+                label
+                for disc_uri, _ in discovered
+                if (label := parse_hsm_uri(disc_uri)[1])
+            )
+        )
+        found_str = f" ({', '.join(tokens)})" if tokens else ""
+        raise HardwareKeyNotFoundError(
+            f"No matching HSM key found for {desc} on connected token(s){found_str}. "
+            "Please insert the YubiKey holding this key."
+        )
+
+    def _recover_hsm_uri(self, key: Key, key_desc: str | None = None) -> str:
+        """Search connected HSM tokens to recover the URI for an unconfigured key."""
+        desc = key_desc or f"key {key.keyid[:8]}"
+        click.echo(
+            f"No HSM configuration found for {desc} ({key.scheme}). "
+            "Searching connected tokens..."
+        )
+        try:
+            discovered = HSMSigner.import_all()
+        except Exception as e:
+            raise click.ClickException(f"Failed to read HW key: {e}") from e
+
+        for uri, imported_key in discovered:
+            if imported_key.keyval == key.keyval:
+                hsm_keyid, token_label = parse_hsm_uri(uri)
+                click.echo(
+                    f"Found matching key on {format_hsm_key(token_label, hsm_keyid)}"
+                )
                 return uri
 
-        raise click.ClickException(
-            f"No matching HSM key found for {key.keyid} in PIV slots "
-            "(9c or 82-95). Check that the right Yubikey is inserted, "
-            "or configure the key URI under [signing-keys] in "
-            f"{self._config_path}."
+        tokens = list(
+            dict.fromkeys(
+                label
+                for disc_uri, _ in discovered
+                if (label := parse_hsm_uri(disc_uri)[1])
+            )
+        )
+        found_str = f" ({', '.join(tokens)})" if tokens else ""
+        raise HardwareKeyNotFoundError(
+            f"No matching HSM key found for {desc} on connected token(s){found_str}. "
+            "Check that the right YubiKey is inserted, or configure the key URI "
+            f"under [signing-keys] in {self._config_path}."
         )
 
     def set_signer(self, key: Key, signer: Signer) -> None:

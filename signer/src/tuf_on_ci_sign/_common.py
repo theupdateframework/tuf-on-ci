@@ -20,16 +20,14 @@ from platformdirs import user_cache_dir
 from securesystemslib.signer import HSMSigner, Key, SigstoreSigner, TKeySigner
 
 from tuf_on_ci_sign._signer_repository import SignerRepository
-from tuf_on_ci_sign._user import PIV_SLOTS, User
+from tuf_on_ci_sign._user import (
+    PIV_SLOT_FOR_KEYID,
+    User,
+    format_hsm_key,
+    parse_hsm_uri,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _parse_piv_slot(value: str) -> int:
-    slot = value.strip().lower()
-    if slot in PIV_SLOTS:
-        return PIV_SLOTS[slot]
-    raise click.BadParameter(f"Unsupported PIV slot '{value}' (expected 9c or 82-95)")
 
 
 @contextmanager
@@ -66,61 +64,137 @@ def signing_event(name: str, config: User) -> Generator[SignerRepository, None, 
         git_expect(["checkout", "-"])
 
 
-def get_signing_key_input() -> tuple[Key, str]:
-    click.echo("\nConfiguring signing key")
-    click.echo(" 1. Sigstore (OpenID Connect)")
-    click.echo(" 2. Yubikey")
-    click.echo(" 3. Tillitis TKey")
-    choice = click.prompt(
-        bold("Please choose the type of signing key you would like to use"),
-        type=click.IntRange(1, 3),
-        default=1,
-    )
+def _matching_rotated_roles(
+    key: Key, rotated_keys: dict[str, list[Key]] | None
+) -> list[str]:
+    if not rotated_keys:
+        return []
+    return [
+        rolename
+        for rolename, keys in rotated_keys.items()
+        if any(prev.keyval == key.keyval for prev in keys)
+    ]
 
-    uri: str
-    key: Key
-    if choice == 1:
-        click.echo(bold("Please authenticate with your Sigstore signing identity"))
-        uri, key = SigstoreSigner.import_via_auth()
-    elif choice == 2:
+
+def _select_hsm_key(
+    rotated_keys: dict[str, list[Key]] | None = None,
+) -> tuple[Key, str]:
+    while True:
         click.prompt(
             bold("Please insert your Yubikey and press enter"),
             default=True,
             show_default=False,
         )
-        hsm_keyid: int = click.prompt(
-            bold("Enter PIV slot (9c or 82-95)"),
-            default="9c",
-            value_proc=_parse_piv_slot,
-        )
         try:
-            uri, key = HSMSigner.import_(hsm_keyid=hsm_keyid)
+            discovered = HSMSigner.import_all()
         except Exception as e:
             raise click.ClickException(f"Failed to read HW key: {e}") from e
-    else:
-        click.prompt(
-            bold("Please insert your Tillitis TKey and press enter"),
-            default=True,
-            show_default=False,
+
+        candidates: list[tuple[str, Key, str, list[str]]] = []
+        for disc_uri, disc_key in discovered:
+            hsm_keyid, token_label = parse_hsm_uri(disc_uri)
+            if hsm_keyid not in PIV_SLOT_FOR_KEYID:
+                logger.debug(
+                    "Skipping non-signing PIV key %s (%s)", disc_uri, disc_key.scheme
+                )
+                continue
+            cand_label = format_hsm_key(token_label, hsm_keyid, disc_key.scheme)
+            matched_roles = _matching_rotated_roles(disc_key, rotated_keys)
+            candidates.append((disc_uri, disc_key, cand_label, matched_roles))
+
+        if candidates:
+            break
+
+        tokens = list(
+            dict.fromkeys(
+                tok_label
+                for disc_uri, _ in discovered
+                if (tok_label := parse_hsm_uri(disc_uri)[1])
+            )
         )
-        passphrase: str | None = click.prompt(
-            bold("Enter TKey passphrase (press Enter for none)"),
-            hide_input=True,
-            default="",
-            show_default=False,
+        token_info = f" on {', '.join(tokens)}" if tokens else ""
+        click.echo(f"No usable PIV signing keys (slots 9c or 82-95) found{token_info}.")
+
+    click.echo("\nAvailable hardware keys:")
+    default_choice = 1
+    found_non_rotated = False
+    for idx, (_, _, cand_label, matched_roles) in enumerate(candidates, start=1):
+        suffix = f" [existing {', '.join(matched_roles)} key]" if matched_roles else ""
+        click.echo(f" {idx}. {cand_label}{suffix}")
+        if not matched_roles and not found_non_rotated:
+            default_choice = idx
+            found_non_rotated = True
+
+    selection = click.prompt(
+        bold("Please select a signing key"),
+        type=click.IntRange(1, len(candidates)),
+        default=default_choice,
+    )
+    selected_uri, selected_key, selected_label, _ = candidates[selection - 1]
+    click.echo(f"Selected {selected_label}")
+    return selected_key, selected_uri
+
+
+def get_signing_key_input(
+    rotated_keys: dict[str, list[Key]] | None = None,
+) -> tuple[Key, str]:
+    while True:
+        click.echo("\nConfiguring signing key")
+        click.echo(" 1. Sigstore (OpenID Connect)")
+        click.echo(" 2. Yubikey")
+        click.echo(" 3. Tillitis TKey")
+        choice = click.prompt(
+            bold("Please choose the type of signing key you would like to use"),
+            type=click.IntRange(1, 3),
+            default=1,
         )
-        if passphrase == "":
-            passphrase = None
-        try:
-            uri, key = TKeySigner.import_(passphrase=passphrase)
-        except Exception as e:
-            raise click.ClickException(f"Failed to read TKey: {e}") from e
-        click.prompt(
-            bold("Please unplug and re-insert your Tillitis TKey, then press enter"),
-            default=True,
-            show_default=False,
-        )
-    return key, uri
+
+        uri: str
+        key: Key
+        if choice == 1:
+            click.echo(bold("Please authenticate with your Sigstore signing identity"))
+            uri, key = SigstoreSigner.import_via_auth()
+        elif choice == 2:
+            key, uri = _select_hsm_key(rotated_keys)
+        else:
+            click.prompt(
+                bold("Please insert your Tillitis TKey and press enter"),
+                default=True,
+                show_default=False,
+            )
+            passphrase: str | None = click.prompt(
+                bold("Enter TKey passphrase (press Enter for none)"),
+                hide_input=True,
+                default="",
+                show_default=False,
+            )
+            if passphrase == "":
+                passphrase = None
+            try:
+                uri, key = TKeySigner.import_(passphrase=passphrase)
+            except Exception as e:
+                raise click.ClickException(f"Failed to read TKey: {e}") from e
+            click.prompt(
+                bold(
+                    "Please unplug and re-insert your Tillitis TKey, then press enter"
+                ),
+                default=True,
+                show_default=False,
+            )
+
+        matched_roles = _matching_rotated_roles(key, rotated_keys)
+        if matched_roles:
+            roles_str = ", ".join(matched_roles)
+            if not click.confirm(
+                bold(
+                    "Warning: Selected key is identical to your existing key for "
+                    f"{roles_str}. Use this key anyway?"
+                ),
+                default=False,
+            ):
+                continue
+
+        return key, uri
 
 
 def git(cmd: list[str]) -> str:

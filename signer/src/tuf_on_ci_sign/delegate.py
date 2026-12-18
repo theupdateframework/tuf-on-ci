@@ -425,7 +425,12 @@ def _update_offline_role(repo: SignerRepository, role: str) -> bool:
         if repo.user.name in new_config.signers and (
             repo.user.name not in active_signers or repo.user.name in rotate_signers
         ):
-            key, uri = get_signing_key_input()
+            rotated_keys: dict[str, list[Key]] | None = None
+            if repo.user.name in rotate_signers:
+                existing = repo.get_user_keys(role)
+                if existing:
+                    rotated_keys = {role: existing}
+            key, uri = get_signing_key_input(rotated_keys=rotated_keys)
     else:
         key = online_key
 
@@ -481,9 +486,10 @@ def delegate(
             git_expect(["commit", "-m", msg, "--signoff", "--", "metadata"])
 
             if repo.unsigned:
-                click.echo(f"Your signature is required for role(s) {repo.unsigned}.")
+                roles = repo.ordered_unsigned
+                click.echo(f"Your signature is required for role(s) {roles}.")
 
-                for rolename in repo.unsigned:
+                for rolename in roles:
                     click.echo(repo.status(rolename))
                     repo.sign(rolename)
 

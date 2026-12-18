@@ -177,6 +177,84 @@ signer_add_delegation()
     done | tuf-on-ci-delegate $EVENT >> $SIGNER_DIR/out 2>&1
 }
 
+signer_add_second_token()
+{
+    USER=$1
+    LABEL=$2
+    PIN=$3
+
+    SIGNER_DIR="$WORK_DIR/$TEST_NAME/${USER,,}"
+    export SOFTHSM2_CONF="$SIGNER_DIR/softhsm2.conf"
+
+    softhsm2-util --init-token --free --label "$LABEL" --so-pin 0000 --pin "$PIN" >> $SIGNER_DIR/out 2>&1
+    PYKCS11LIB="$SOFTHSMLIB" python - "$LABEL" "$PIN" <<'EOF' >> $SIGNER_DIR/out 2>&1
+import os
+import sys
+import pkcs11
+
+label, pin = sys.argv[1], sys.argv[2]
+lib = pkcs11.lib(os.environ["PYKCS11LIB"])
+token = lib.get_token(token_label=label)
+# DER-encoded OID for secp384r1 (1.3.132.0.34)
+ec_params = bytes.fromhex("06052b81040022")
+cka_id = pkcs11.util.biginteger(2)
+with token.open(rw=True, user_pin=pin) as session:
+    session.generate_keypair(
+        pkcs11.KeyType.EC,
+        384,
+        store=True,
+        mechanism=pkcs11.Mechanism.EC_KEY_PAIR_GEN,
+        public_template={
+            pkcs11.Attribute.CLASS: pkcs11.ObjectClass.PUBLIC_KEY,
+            pkcs11.Attribute.PRIVATE: False,
+            pkcs11.Attribute.TOKEN: True,
+            pkcs11.Attribute.VERIFY: True,
+            pkcs11.Attribute.KEY_TYPE: pkcs11.KeyType.EC,
+            pkcs11.Attribute.EC_PARAMS: ec_params,
+            pkcs11.Attribute.ID: cka_id,
+        },
+        private_template={
+            pkcs11.Attribute.CLASS: pkcs11.ObjectClass.PRIVATE_KEY,
+            pkcs11.Attribute.KEY_TYPE: pkcs11.KeyType.EC,
+            pkcs11.Attribute.TOKEN: True,
+            pkcs11.Attribute.SENSITIVE: True,
+            pkcs11.Attribute.SIGN: True,
+            pkcs11.Attribute.ID: cka_id,
+        },
+    )
+EOF
+}
+
+signer_rotate_root_two_tokens()
+{
+    USER=$1
+    EVENT=$2
+    NEW_PIN=$3
+    OLD_PIN=$4
+
+    SIGNER_DIR="$WORK_DIR/$TEST_NAME/${USER,,}"
+    SIGNER_GIT="$SIGNER_DIR/git"
+    export SOFTHSM2_CONF="$SIGNER_DIR/softhsm2.conf"
+
+    INPUT=(
+        "3"                 # Rotate signer keys
+        ""                  # Default: rotate @tuf-on-ci-$USER
+        ""                  # Configure root? [enter to continue]
+        "2"                 # Choose signing key [2: yubikey]
+        ""                  # Insert HW key and press enter
+        ""                  # Select signing key (default skips existing root key)
+        "$NEW_PIN"          # sign root with new key (token2)
+        "$OLD_PIN"          # sign root with previous key (mytoken)
+        ""                  # press enter to push
+    )
+
+    cd $SIGNER_GIT
+
+    for line in "${INPUT[@]}"; do
+        echo $line
+    done | tuf-on-ci-delegate $EVENT root >> $SIGNER_DIR/out 2>&1
+}
+
 signer_change_root_signer()
 {
     # run tuf-on-ci-delegate to change root signer from user1 to user2:
@@ -553,6 +631,7 @@ setup_test() {
     REPO_GIT="$REPO_DIR/git"
 
     mkdir -p $REPO_GIT $UPSTREAM_GIT $PUBLISH_DIR
+    export XDG_DATA_HOME="$WORK_DIR/$TEST_NAME/xdg_data"
 
     repo_setup
     signer_setup "User1"
@@ -896,6 +975,35 @@ test_root_key_rotation()
     echo "OK"
 }
 
+test_same_signer_two_token_rotation()
+{
+    echo -n "Same-signer two-token root rotation... "
+    setup_test "same-signer-two-token-rotation"
+
+    # user1 initializes repository with original token (mytoken, PIN 0000)
+    signer_init user1 sign/initial
+    repo_merge sign/initial
+    repo_online_sign
+
+    # Attach a second SoftHSM token with a different PIN (1111) simultaneously
+    signer_add_second_token user1 token2 1111
+
+    # Rotate user1's root key from mytoken to token2 with both tokens connected
+    signer_rotate_root_two_tokens user1 sign/rotate-root 1111 0000
+
+    # Confirm UX output clearly identified both tokens and new/previous keys
+    grep -q "\[existing root key\]" "$WORK_DIR/$TEST_NAME/user1/out"
+    grep -q "Signing root (new key .*) with token2, slot 9c" "$WORK_DIR/$TEST_NAME/user1/out"
+    grep -q "Signing root (previous key .*) with mytoken, slot 9c" "$WORK_DIR/$TEST_NAME/user1/out"
+
+    # Repository must accept the rotated root v2 signed by both keys
+    repo_merge sign/rotate-root
+    repo_online_sign
+    repo_publish
+
+    echo "OK"
+}
+
 OS=$(uname -s)
 
 # run the tests under a fake time
@@ -934,3 +1042,4 @@ test_multi_user_signing
 test_target_changes
 test_target_changes_in_delegations
 test_root_key_rotation
+test_same_signer_two_token_rotation
