@@ -603,10 +603,7 @@ class SignerRepository(Repository):
             for keyid in keyids:
                 key = delegator.get_key(keyid)
                 key_owner = get_signer(key)
-                if key_owner in config.signers and key_owner not in rotate_set:
-                    # signer is still a signer
-                    config.signers.remove(key_owner)
-                else:
+                if key_owner not in config.signers or key_owner in rotate_set:
                     # signer was removed or key is being rotated
                     delegator.revoke_key(keyid, rolename)
                     key_revoked = True
