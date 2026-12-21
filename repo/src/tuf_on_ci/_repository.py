@@ -388,6 +388,10 @@ class CIRepository(Repository):
             for key in md.signed.keys.values():
                 if not _keyid_matches_content(key):
                     return False, f"Key {key.keyid} keyid does not match content hash"
+        elif isinstance(md.signed, Targets) and md.signed.delegations:
+            for key in md.signed.delegations.keys.values():
+                if not _keyid_matches_content(key):
+                    return False, f"Key {key.keyid} keyid does not match content hash"
 
         # TODO for root:
         # * check delegations are correct
