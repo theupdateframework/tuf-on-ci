@@ -43,7 +43,12 @@ def sign(verbose: int, push: bool, event_name: str):
             click.echo(
                 f"You have been invited to become a signer for role(s) {repo.invites}."
             )
-            key, uri = get_signing_key_input()
+            rotated_keys = {
+                rolename: prev_keys
+                for rolename in repo.invites
+                if (prev_keys := repo.get_user_keys(rolename, known_good=True))
+            }
+            key, uri = get_signing_key_input(rotated_keys=rotated_keys or None)
             for rolename in repo.invites.copy():
                 # Modify the delegation
                 role_config = repo.get_role_config(rolename)
@@ -53,14 +58,16 @@ def sign(verbose: int, push: bool, event_name: str):
 
             # Sign everything
             if repo.unsigned:
-                click.echo(f"Your signature is requested for role(s) {repo.unsigned}.")
-                for rolename in repo.unsigned:
+                roles = repo.ordered_unsigned
+                click.echo(f"Your signature is requested for role(s) {roles}.")
+                for rolename in roles:
                     click.echo(repo.status(rolename))
                     repo.sign(rolename)
             change_status = f"{user_config.name} accepted invitation"
         elif repo.state == SignerState.SIGNATURE_NEEDED:
-            click.echo(f"Your signature is requested for role(s) {repo.unsigned}.")
-            for rolename in repo.unsigned:
+            roles = repo.ordered_unsigned
+            click.echo(f"Your signature is requested for role(s) {roles}.")
+            for rolename in roles:
                 click.echo(repo.status(rolename))
                 repo.sign(rolename)
             change_status = f"Signature from {user_config.name}"

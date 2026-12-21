@@ -17,7 +17,7 @@ from enum import Enum, unique
 from glob import glob
 
 import click
-from pkcs11.exceptions import UserNotLoggedIn
+from pkcs11.exceptions import PinIncorrect, PinLocked, UserNotLoggedIn
 from securesystemslib.exceptions import KeyMismatchError, UnverifiedSignatureError
 from securesystemslib.formats import encode_canonical
 from securesystemslib.hash import digest
@@ -44,7 +44,7 @@ from tuf.api.metadata import (
 from tuf.api.serialization.json import CanonicalJSONSerializer, JSONSerializer
 from tuf.repository import AbortEdit, Repository
 
-from tuf_on_ci_sign._user import User
+from tuf_on_ci_sign._user import HardwareKeyNotFoundError, User, describe_signer
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +175,19 @@ class SignerRepository(Repository):
             return self._invites[self.user.name]
         except KeyError:
             return []
+
+    @property
+    def ordered_unsigned(self) -> list[str]:
+        """Return unsigned roles in deterministic order (root, targets, then A-Z)."""
+        return sorted(self.unsigned, key=lambda r: (r != "root", r != "targets", r))
+
+    def get_user_keys(self, rolename: str, known_good: bool = False) -> list[Key]:
+        """Return keys owned by the current user for `rolename`."""
+        return [
+            key
+            for key in self._get_keys(rolename, known_good)
+            if key.unrecognized_fields.get(TAG_KEYOWNER) == self.user.name
+        ]
 
     def open_delegation_invites(
         self, rolename: str, md: Metadata | None = None
@@ -325,33 +338,59 @@ class SignerRepository(Repository):
 
         return keys
 
-    def _sign(self, role: str, md: Metadata, key: Key) -> None:
+    def _sign(
+        self, role: str, md: Metadata, key: Key, key_desc: str | None = None
+    ) -> None:
+        desc = key_desc or f"key {key.keyid[:8]}"
         while True:
+            signer: Signer | None = None
             try:
-                signer = self.user.get_signer(key)
+                signer = self.user.get_signer(key, key_desc=desc)
+                click.echo(
+                    f"Signing {role} ({desc}) with {describe_signer(signer, key)}"
+                )
                 sig = md.sign(signer, True)
                 key.verify_signature(sig, md.signed_bytes)
                 self.user.set_signer(key, signer)
                 break
+            except HardwareKeyNotFoundError as e:
+                click.echo(f"Failed to sign {role} ({desc}):\n    {e}")
             except KeyMismatchError:
-                print("Error: Signing key does not match the public key.")
+                click.echo(
+                    f"Error: Signing key does not match the public key ({desc})."
+                )
                 if key.keytype == "ml-dsa":
-                    print(
+                    click.echo(
                         "This could mean incorrect passphrase. "
                         "Please unplug and re-insert your TKey before retrying."
                     )
             except UnsignedMetadataError as e:
                 # Very light error handling for specific PKCS11 errors
-                msg = str(e)
-                if isinstance(e.__context__, UserNotLoggedIn):
+                cause = e.__cause__ or e.__context__
+                msg = str(cause) if cause is not None else str(e)
+                if isinstance(cause, UserNotLoggedIn):
                     msg = "Required authentication (e.g. touch) did not happen"
+                elif isinstance(cause, PinIncorrect):
+                    msg = "Incorrect PIN"
+                elif isinstance(cause, PinLocked):
+                    msg = "PIN is locked"
 
-                print(f"Failed to sign {role} with {self.user.name} key:\n    {msg}")
+                target = (
+                    describe_signer(signer, key)
+                    if signer is not None
+                    else self.user.name
+                )
+                click.echo(f"Failed to sign {role} ({desc}) with {target}:\n    {msg}")
                 logger.debug("Sign traceback", exc_info=True)
             except UnverifiedSignatureError as e:
-                print(
-                    f"Failed to verify {self.user.name} signature "
-                    f"(is this the correct key?)\n    {e}"
+                target = (
+                    describe_signer(signer, key)
+                    if signer is not None
+                    else self.user.name
+                )
+                click.echo(
+                    f"Failed to verify {self.user.name} signature ({desc}) "
+                    f"from {target} (is this the correct key?)\n    {e}"
                 )
                 logger.debug("Verify traceback", exc_info=True)
 
@@ -909,11 +948,14 @@ class SignerRepository(Repository):
     def sign(self, rolename: str):
         """Sign without payload changes"""
         md = self.open(rolename)
-        signing_keys: dict[str, Key] = {}
+        current_keys: dict[str, Key] = {}
         for key in self._get_keys(rolename):
             keyowner = key.unrecognized_fields[TAG_KEYOWNER]
             if keyowner == self.user.name:
-                signing_keys[key.keyid] = key
+                current_keys[key.keyid] = key
+
+        signing_keys: dict[str, Key] = dict(current_keys)
+        prev_only_keyids: set[str] = set()
 
         if rolename == "root":
             # special case for import: if the same key was used with different keyid
@@ -928,13 +970,22 @@ class SignerRepository(Repository):
             for key in self._get_keys(rolename, True):
                 keyowner = key.unrecognized_fields[TAG_KEYOWNER]
                 if keyowner == self.user.name:
+                    if key.keyid not in current_keys:
+                        prev_only_keyids.add(key.keyid)
                     signing_keys[key.keyid] = key
 
         if not signing_keys:
             raise ValueError(f"{rolename} signing key for {self.user.name} not found")
 
+        is_rotation = bool(prev_only_keyids and current_keys)
         for key in signing_keys.values():
-            self._sign(rolename, md, key)
+            if key.keyid in prev_only_keyids:
+                key_desc = f"previous key {key.keyid[:8]}"
+            elif is_rotation and key.keyid in current_keys:
+                key_desc = f"new key {key.keyid[:8]}"
+            else:
+                key_desc = f"key {key.keyid[:8]}"
+            self._sign(rolename, md, key, key_desc)
         self._write(rolename, md)
 
     def force_compliant_keyids(self, rolename: str) -> bool:

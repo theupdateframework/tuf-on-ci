@@ -5,10 +5,16 @@ import unittest.mock
 from tempfile import TemporaryDirectory
 
 import click
-from securesystemslib.signer import HSMSigner, SSlibKey
+from securesystemslib.signer import HSMSigner, SigstoreSigner, SSlibKey, TKeySigner
 
 from tuf_on_ci_sign import _user
-from tuf_on_ci_sign._user import User
+from tuf_on_ci_sign._user import (
+    HardwareKeyNotFoundError,
+    User,
+    describe_signer,
+    format_hsm_key,
+    parse_hsm_uri,
+)
 
 # Long lines are ok here
 # ruff: noqa: E501
@@ -131,9 +137,8 @@ class TestUser(unittest.TestCase):
             user = User(inifile)
             self.assertEqual(user.pykcs11lib, mock_pkcs11lib)
 
-    @unittest.mock.patch("click.prompt", return_value=True)
-    @unittest.mock.patch("securesystemslib.signer.HSMSigner.import_")
-    def test_signing_keys(self, mock_import, _mock_prompt):
+    @unittest.mock.patch("securesystemslib.signer.HSMSigner.import_all")
+    def test_signing_keys(self, mock_import_all):
         with TemporaryDirectory() as tempdir:
             inifile = os.path.join(tempdir, ".tuf-on-ci-sign.ini")
             statefile = os.path.join(tempdir, "signing-keys.ini")
@@ -153,15 +158,14 @@ class TestUser(unittest.TestCase):
             # Cache the signer
             user.set_signer(HSM_KEY, hsm_signer)
 
-            # If the signing key is not configured, probe PIV slots (9c first)
-            # and save the matched URI to the machine state file
-            mock_import.return_value = (
-                "hsm:2?label=YubiKey+PIV+%2315835999",
-                NONCONFIGURED_KEY,
-            )
+            # If the signing key is not configured, search connected tokens via
+            # import_all() and save the matched URI to the machine state file
+            mock_import_all.return_value = [
+                ("hsm:2?label=YubiKey+PIV+%2315835999", NONCONFIGURED_KEY),
+            ]
             other_signer = user.get_signer(NONCONFIGURED_KEY)
             self.assertIsInstance(other_signer, HSMSigner)
-            mock_import.assert_called_once_with(hsm_keyid=2)
+            mock_import_all.assert_called_once_with()
             self.assertEqual(
                 user._app_data["signing-keys"][NONCONFIGURED_KEY.keyid],
                 "hsm:2?label=YubiKey+PIV+%2315835999",
@@ -178,56 +182,163 @@ class TestUser(unittest.TestCase):
             second_hsm_signer = user.get_signer(HSM_KEY)
             self.assertIs(hsm_signer, second_hsm_signer)
 
-    @unittest.mock.patch("click.prompt", return_value=True)
-    @unittest.mock.patch("securesystemslib.signer.HSMSigner.import_")
-    def test_hsm_recovery(self, mock_import, _mock_prompt):
+    @unittest.mock.patch("securesystemslib.signer.HSMSigner.import_all")
+    def test_hsm_recovery(self, mock_import_all):
         with TemporaryDirectory() as tempdir:
             inifile = os.path.join(tempdir, ".tuf-on-ci-sign.ini")
             with open(inifile, "w") as f:
                 f.write(WITH_PYKCS11LIB)
 
-            # 1. Key is in slot 82 (keyid 5) while 9c (keyid 2) holds a different key
+            # 1. Key is in slot 82 on a second token while token 1 holds a different key
             statefile = os.path.join(tempdir, "state_82.ini")
-            mock_import.side_effect = [
-                ("hsm:2?label=YubiKey+PIV+%2315835999", HSM_KEY),
-                ("hsm:5?label=YubiKey+PIV+%2315835999", NONCONFIGURED_KEY),
+            mock_import_all.return_value = [
+                ("hsm:2?label=YubiKey+PIV+%2311111111", HSM_KEY),
+                ("hsm:5?label=YubiKey+PIV+%2322222222", NONCONFIGURED_KEY),
             ]
             user = User(inifile, data_path=statefile)
             signer = user.get_signer(NONCONFIGURED_KEY)
             self.assertIsInstance(signer, HSMSigner)
             self.assertEqual(signer.hsm_keyid, 5)
-            self.assertEqual(
-                mock_import.call_args_list,
-                [unittest.mock.call(hsm_keyid=2), unittest.mock.call(hsm_keyid=5)],
-            )
+            self.assertEqual(signer.token_label, "YubiKey PIV #22222222")
+            mock_import_all.assert_called_once_with()
             self.assertEqual(
                 user._app_data["signing-keys"][NONCONFIGURED_KEY.keyid],
-                "hsm:5?label=YubiKey+PIV+%2315835999",
+                "hsm:5?label=YubiKey+PIV+%2322222222",
             )
 
-            # 2. No matching key in any slot: raises ClickException and does not poison state
+            # 2. No matching key on connected token: raises retryable error without poisoning state
             statefile_miss = os.path.join(tempdir, "state_miss.ini")
-            mock_import.reset_mock()
-            mock_import.side_effect = ValueError(
-                "No keys found unauthenticated and no secrets handler provided"
-            )
+            mock_import_all.reset_mock()
+            mock_import_all.return_value = [
+                ("hsm:2?label=YubiKey+PIV+%2311111111", HSM_KEY),
+            ]
             user_miss = User(inifile, data_path=statefile_miss)
-            with self.assertRaises(click.ClickException):
+            with self.assertRaises(HardwareKeyNotFoundError) as ctx:
                 user_miss.get_signer(NONCONFIGURED_KEY)
+            self.assertIn("YubiKey PIV #11111111", str(ctx.exception))
             self.assertNotIn(
                 NONCONFIGURED_KEY.keyid, user_miss._app_data["signing-keys"]
             )
             self.assertFalse(os.path.exists(statefile_miss))
 
-            # 3. Token-level error fails immediately without probing every slot
+            # 3. No token connected (empty import_all) raises retryable HardwareKeyNotFoundError
             statefile_notoken = os.path.join(tempdir, "state_notoken.ini")
-            mock_import.reset_mock()
-            mock_import.side_effect = ValueError("No PKCS#11 token found")
+            mock_import_all.reset_mock()
+            mock_import_all.return_value = []
             user_notoken = User(inifile, data_path=statefile_notoken)
+            with self.assertRaises(HardwareKeyNotFoundError):
+                user_notoken.get_signer(NONCONFIGURED_KEY)
+            self.assertFalse(os.path.exists(statefile_notoken))
+
+            # 4. Missing PYKCS11LIB raises fatal ClickException
+            mock_import_all.side_effect = ValueError(
+                "PYKCS11LIB environment variable must be set"
+            )
             with self.assertRaises(click.ClickException):
                 user_notoken.get_signer(NONCONFIGURED_KEY)
-            mock_import.assert_called_once_with(hsm_keyid=2)
-            self.assertFalse(os.path.exists(statefile_notoken))
+
+    @unittest.mock.patch("securesystemslib.signer.HSMSigner.import_all")
+    def test_unlabeled_hsm_uri_resolution(self, mock_import_all):
+        with TemporaryDirectory() as tempdir:
+            inifile = os.path.join(tempdir, ".tuf-on-ci-sign.ini")
+            statefile = os.path.join(tempdir, "signing-keys.ini")
+            with open(inifile, "w") as f:
+                f.write(WITH_PYKCS11LIB)
+
+            # 1. Legacy cached bare 'hsm:' auto-upgrades when matched on connected token
+            with open(statefile, "w") as f:
+                f.write(f"[signing-keys]\n{HSM_KEY.keyid} = hsm:\n")
+
+            mock_import_all.return_value = [
+                ("hsm:2?label=YubiKey+PIV+%2322222222", NONCONFIGURED_KEY),
+                ("hsm:2?label=YubiKey+PIV+%2311111111", HSM_KEY),
+            ]
+            user = User(inifile, data_path=statefile)
+            signer = user.get_signer(HSM_KEY)
+            self.assertIsInstance(signer, HSMSigner)
+            self.assertEqual(signer.token_label, "YubiKey PIV #11111111")
+            self.assertEqual(
+                user._app_data["signing-keys"][HSM_KEY.keyid],
+                "hsm:2?label=YubiKey+PIV+%2311111111",
+            )
+
+            # 2. Legacy cached bare 'hsm:' fails fast if only wrong YubiKey is connected
+            statefile_wrong = os.path.join(tempdir, "state_wrong.ini")
+            with open(statefile_wrong, "w") as f:
+                f.write(f"[signing-keys]\n{HSM_KEY.keyid} = hsm:\n")
+            mock_import_all.return_value = [
+                ("hsm:2?label=YubiKey+PIV+%2322222222", NONCONFIGURED_KEY),
+            ]
+            user_wrong = User(inifile, data_path=statefile_wrong)
+            with self.assertRaises(HardwareKeyNotFoundError) as ctx:
+                user_wrong.get_signer(HSM_KEY)
+            self.assertIn("YubiKey PIV #22222222", str(ctx.exception))
+
+            # 3. Unlabeled repo override resolves without modifying user cache
+            override_ini = os.path.join(tempdir, "override.ini")
+            statefile_empty = os.path.join(tempdir, "state_empty.ini")
+            with open(override_ini, "w") as f:
+                f.write(f"{WITH_PYKCS11LIB}\n[signing-keys]\n{HSM_KEY.keyid} = hsm:2\n")
+            mock_import_all.return_value = [
+                ("hsm:2?label=YubiKey+PIV+%2311111111", HSM_KEY),
+            ]
+            user_override = User(override_ini, data_path=statefile_empty)
+            signer_override = user_override.get_signer(HSM_KEY)
+            self.assertIsInstance(signer_override, HSMSigner)
+            self.assertEqual(signer_override.token_label, "YubiKey PIV #11111111")
+            self.assertFalse(os.path.exists(statefile_empty))
+
+            # 4. Connected token with no unauthenticated keys (CKA_PRIVATE) falls back
+            mock_import_all.return_value = []
+            signer_priv = user_override.get_signer(HSM_KEY)
+            self.assertIsInstance(signer_priv, HSMSigner)
+            self.assertIsNone(signer_priv.token_label)
+
+    def test_hsm_formatting_and_describe_signer(self):
+        self.assertEqual(
+            parse_hsm_uri("hsm:2?label=YubiKey+PIV+%2315835999"),
+            (2, "YubiKey PIV #15835999"),
+        )
+        self.assertEqual(parse_hsm_uri("hsm:"), (2, None))
+        self.assertEqual(
+            format_hsm_key("YubiKey PIV #15835999", 2, "ecdsa-sha2-nistp384"),
+            "YubiKey PIV #15835999, slot 9c (ecdsa-sha2-nistp384)",
+        )
+        self.assertEqual(
+            format_hsm_key("YubiKey PIV #15835999", 5),
+            "YubiKey PIV #15835999, slot 82",
+        )
+        self.assertEqual(format_hsm_key(None, 2), "HSM (slot 9c)")
+        self.assertEqual(
+            format_hsm_key("OtherToken", 99),
+            "OtherToken, keyid 99",
+        )
+
+        hsm_signer = HSMSigner(2, HSM_KEY, lambda _: "123456", "YubiKey PIV #15835999")
+        self.assertEqual(
+            describe_signer(hsm_signer, HSM_KEY),
+            "YubiKey PIV #15835999, slot 9c",
+        )
+        tkey_signer = unittest.mock.MagicMock(spec=TKeySigner)
+        self.assertEqual(describe_signer(tkey_signer), "Tillitis TKey")
+        sigstore_signer = unittest.mock.MagicMock(spec=SigstoreSigner)
+        self.assertEqual(describe_signer(sigstore_signer), "Sigstore")
+
+    def test_secrets_handler_includes_slot_hint(self):
+        handler = User._make_secrets_handler("slot 9c")
+        with (
+            unittest.mock.patch("sys.stdin.isatty", return_value=True),
+            unittest.mock.patch("click.prompt", return_value="123456") as mock_prompt,
+        ):
+            self.assertEqual(handler("pin for YubiKey PIV #15835999"), "123456")
+            prompt_msg = mock_prompt.call_args[0][0]
+            self.assertIn("pin for YubiKey PIV #15835999 (slot 9c)", prompt_msg)
+
+            mock_prompt.reset_mock()
+            self.assertEqual(handler("passphrase"), "123456")
+            prompt_msg = mock_prompt.call_args[0][0]
+            self.assertIn("Enter passphrase to sign", prompt_msg)
+            self.assertNotIn("slot 9c", prompt_msg)
 
     @unittest.mock.patch("click.prompt")
     @unittest.mock.patch("securesystemslib.signer.TKeySigner.import_")
