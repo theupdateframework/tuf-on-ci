@@ -58,7 +58,7 @@ def _get_offline_input(
     active_set = set(active_signers or [])
     rotate_signers: list[str] = []
     click.echo(f"\nConfiguring role {role}")
-    username_re = re.compile("^\\@[0-9a-zA-Z\\-]+$")
+    username_re = re.compile("^\\@[0-9a-zA-Z_\\-]+$")
 
     def verify_signers(response: str) -> list[str]:
         # The list is presented in brackets [], if users tries to
