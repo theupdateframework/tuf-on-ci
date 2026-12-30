@@ -114,7 +114,7 @@ runs:
         github-token: ${{ inputs.token }}
         script: |
           console.log('Dispatching publish workflow')
-          github.rest.actions.createWorkflowDispatch({
+          await github.rest.actions.createWorkflowDispatch({
             owner: context.repo.owner,
             repo: context.repo.repo,
             workflow_id: 'publish.yml',

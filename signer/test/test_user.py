@@ -5,6 +5,7 @@ import unittest.mock
 from tempfile import TemporaryDirectory
 
 import click
+from keylet import TKeyNotInFirmwareModeError, TKeyUnexpectedAppError
 from securesystemslib.signer import HSMSigner, SSlibKey
 
 from tuf_on_ci_sign import _user
@@ -296,8 +297,19 @@ class TestUser(unittest.TestCase):
 
             # 2c. Import failure during recovery -> raises ClickException
             mock_import.side_effect = Exception("Device communication error")
-            with self.assertRaises(click.ClickException):
+            with self.assertRaises(click.ClickException) as ctx:
                 user_mismatch.get_signer(ML_DSA_KEY)
+            self.assertNotIn("unplug and re-insert", str(ctx.exception))
+
+            # 2d. Unexpected app or non-firmware mode -> includes replug hint
+            for exc in (
+                TKeyUnexpectedAppError("unknown app"),
+                TKeyNotInFirmwareModeError("not in firmware mode"),
+            ):
+                mock_import.side_effect = exc
+                with self.assertRaises(click.ClickException) as ctx:
+                    user_mismatch.get_signer(ML_DSA_KEY)
+                self.assertIn("unplug and re-insert your TKey", str(ctx.exception))
 
     def test_save_signing_key_uri(self):
         with TemporaryDirectory() as tempdir:
