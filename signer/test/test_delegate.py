@@ -1,4 +1,4 @@
-"""Tests for tuf_on_ci_sign.delegate interactive rotation input."""
+"""Tests for tuf_on_ci_sign.delegate interactive offline role input."""
 
 import unittest
 
@@ -9,7 +9,7 @@ from tuf_on_ci_sign._signer_repository import OfflineConfig
 from tuf_on_ci_sign.delegate import _get_offline_input
 
 
-class TestOfflineRotateInput(unittest.TestCase):
+class OfflineInputTestCase(unittest.TestCase):
     def _invoke(
         self,
         config: OfflineConfig,
@@ -30,6 +30,24 @@ class TestOfflineRotateInput(unittest.TestCase):
         res = CliRunner().invoke(cmd, input=user_input)
         return res, result_box
 
+
+class TestOfflineSignerInput(OfflineInputTestCase):
+    def test_accepts_managed_user_name(self):
+        # Enterprise Managed Users have an underscore in their username
+        cfg = OfflineConfig(["@alice"], 1, 365, 60)
+        res, box = self._invoke(cfg, None, "1\n@octo-cat_corp\n\n")
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertEqual(box["config"].signers, ["@octo-cat_corp"])
+
+    def test_rejects_invalid_username(self):
+        cfg = OfflineConfig(["@alice"], 1, 365, 60)
+        res, box = self._invoke(cfg, None, "1\n@octo.cat\n@bob\n\n")
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn("Invalid username @octo.cat", res.output)
+        self.assertEqual(box["config"].signers, ["@bob"])
+
+
+class TestOfflineRotateInput(OfflineInputTestCase):
     def test_rotate_hidden_without_active_signers(self):
         cfg = OfflineConfig(["@alice"], 1, 365, 60)
         res, box = self._invoke(cfg, None, "\n")
