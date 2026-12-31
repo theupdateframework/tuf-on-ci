@@ -6,12 +6,18 @@ from copy import deepcopy
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from click.testing import CliRunner
 from securesystemslib.formats import encode_canonical
 from securesystemslib.hash import digest
-from tuf.api.metadata import Metadata, Root
+from securesystemslib.signer import CryptoSigner
+from tuf.api.metadata import DelegatedRole, Delegations, Metadata, Root, Targets
 
-from tuf_on_ci._repository import CIRepository, _keyid_matches_content
-from tuf_on_ci.signing_event import _find_changed_target_roles, _push_signing_event
+from tuf_on_ci._repository import TAG_ONLINE_URI, CIRepository, _keyid_matches_content
+from tuf_on_ci.signing_event import (
+    _find_changed_target_roles,
+    _push_signing_event,
+    online_sign_targets,
+)
 
 
 class TestKeyidMatchesContent(unittest.TestCase):
@@ -201,6 +207,187 @@ class TestPushSigningEvent(unittest.TestCase):
             self.assertRaises(subprocess.CalledProcessError),
         ):
             _push_signing_event("sign/targets-v2")
+
+
+class TestOnlineSignTargets(unittest.TestCase):
+    """Test hardening of online_sign_targets and CIRepository.sign() (#919)."""
+
+    @staticmethod
+    def _make_online_key(uri: str):
+        signer = CryptoSigner.generate_ed25519()
+        key = deepcopy(signer.public_key)
+        key.unrecognized_fields[TAG_ONLINE_URI] = uri
+        return CryptoSigner(signer._private_key, key), key
+
+    def _setup_dirs(self) -> tuple[str, str]:
+        prev_dir = TemporaryDirectory()
+        cur_dir = TemporaryDirectory()
+        self.addCleanup(prev_dir.cleanup)
+        self.addCleanup(cur_dir.cleanup)
+        return prev_dir.name, cur_dir.name
+
+    def test_sign_uses_known_good_online_uri_for_targets_and_delegations(self):
+        """sign() ignores attacker-injected URIs on the branch and uses prev_dir."""
+        prev_dir, cur_dir = self._setup_dirs()
+        good_targets_signer, good_targets_key = self._make_online_key(
+            "good-kms:targets"
+        )
+        _, evil_targets_key = self._make_online_key("evil-kms:targets")
+        good_del_signer, good_del_key = self._make_online_key("good-kms:role1")
+        _, evil_del_key = self._make_online_key("evil-kms:role1")
+
+        # Known-good root and targets delegate to the trusted online keys
+        good_root = Root()
+        good_root.add_key(good_targets_key, "targets")
+        Metadata(good_root).to_file(os.path.join(prev_dir, "root.json"))
+
+        good_targets = Targets(
+            delegations=Delegations(
+                keys={good_del_key.keyid: good_del_key},
+                roles={
+                    "role1": DelegatedRole(
+                        "role1", [good_del_key.keyid], 1, True, ["role1/*"]
+                    )
+                },
+            )
+        )
+        Metadata(good_targets).to_file(os.path.join(prev_dir, "targets.json"))
+
+        # Untrusted branch replaces URIs in root.json and targets.json
+        evil_root = Root()
+        evil_root.add_key(evil_targets_key, "targets")
+        Metadata(evil_root).to_file(os.path.join(cur_dir, "root.json"))
+
+        evil_targets = Targets(
+            delegations=Delegations(
+                keys={evil_del_key.keyid: evil_del_key},
+                roles={
+                    "role1": DelegatedRole(
+                        "role1", [evil_del_key.keyid], 1, True, ["role1/*"]
+                    ),
+                    "branchonly": DelegatedRole(
+                        "branchonly", [evil_del_key.keyid], 1, True, ["branchonly/*"]
+                    ),
+                },
+            )
+        )
+        Metadata(evil_targets).to_file(os.path.join(cur_dir, "targets.json"))
+        Metadata(Targets()).to_file(os.path.join(cur_dir, "role1.json"))
+        Metadata(Targets()).to_file(os.path.join(cur_dir, "branchonly.json"))
+
+        repo = CIRepository(cur_dir, prev_dir)
+        seen_uris: list[str] = []
+
+        def fake_from_priv_key_uri(uri: str, _public_key):
+            seen_uris.append(uri)
+            if uri == "good-kms:targets":
+                return good_targets_signer
+            if uri == "good-kms:role1":
+                return good_del_signer
+            raise AssertionError(f"Unexpected untrusted URI used: {uri}")
+
+        with mock.patch(
+            "tuf_on_ci._repository.Signer.from_priv_key_uri",
+            side_effect=fake_from_priv_key_uri,
+        ):
+            self.assertTrue(repo.sign("targets"))
+            self.assertTrue(repo.sign("role1"))
+            # Role only delegated on the unsigned branch must not be signed
+            self.assertFalse(repo.sign("branchonly"))
+
+        self.assertEqual(seen_uris, ["good-kms:targets", "good-kms:role1"])
+        # Verify signatures were created with the known-good keys
+        signed_targets = Metadata.from_file(os.path.join(cur_dir, "targets.json"))
+        good_root.verify_delegate(
+            "targets", signed_targets.signed_bytes, signed_targets.signatures
+        )
+        signed_role1 = Metadata.from_file(os.path.join(cur_dir, "role1.json"))
+        good_targets.verify_delegate(
+            "role1", signed_role1.signed_bytes, signed_role1.signatures
+        )
+
+    def test_sign_rejects_non_targets_metadata_and_missing_prev_dir(self):
+        """sign() rejects non-Targets payloads, non-targets roles, and prev_dir=None."""
+        prev_dir, cur_dir = self._setup_dirs()
+        _, good_key = self._make_online_key("good-kms:role1")
+
+        good_targets = Targets(
+            delegations=Delegations(
+                keys={good_key.keyid: good_key},
+                roles={
+                    "role1": DelegatedRole(
+                        "role1", [good_key.keyid], 1, True, ["role1/*"]
+                    )
+                },
+            )
+        )
+        Metadata(good_targets).to_file(os.path.join(prev_dir, "targets.json"))
+        # Store a Root metadata payload under a targets role filename
+        Metadata(Root()).to_file(os.path.join(cur_dir, "role1.json"))
+
+        repo = CIRepository(cur_dir, prev_dir)
+        with self.assertRaisesRegex(ValueError, "is not Targets"):
+            repo.sign("role1")
+
+        for non_targets in ("root", "timestamp", "snapshot"):
+            with self.assertRaisesRegex(ValueError, "Non-targets role"):
+                repo.sign(non_targets)
+
+        no_prev_repo = CIRepository(cur_dir)
+        with self.assertRaisesRegex(ValueError, "Known-good metadata directory"):
+            no_prev_repo.sign("role1")
+
+    def test_online_sign_targets_cli_passes_known_good_prev_dir(self):
+        """online_sign_targets clones merge-base and passes prev_dir to CIRepository."""
+        captured_prev_dirs: list[str | None] = []
+
+        class FakeRepo:
+            def __init__(self, _dir: str, prev_dir: str | None = None):
+                captured_prev_dirs.append(prev_dir)
+
+            def is_signed(self, _role: str) -> bool:
+                return True
+
+        def fake_git(cmd: list[str]):
+            if cmd[:2] == ["branch", "--show-current"]:
+                return subprocess.CompletedProcess(cmd, 0, "sign/test\n", "")
+            if cmd[:2] == ["rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(cmd, 0, "aaaa1111\n", "")
+            if cmd[:1] == ["merge-base"]:
+                return subprocess.CompletedProcess(cmd, 0, "bbbb2222\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        runner = CliRunner()
+        with (
+            mock.patch("tuf_on_ci.signing_event.os.path.exists", return_value=True),
+            mock.patch("tuf_on_ci.signing_event._git", side_effect=fake_git),
+            mock.patch("tuf_on_ci.signing_event.CIRepository", FakeRepo),
+        ):
+            res = runner.invoke(online_sign_targets, ["--no-push", "targets"])
+
+        self.assertEqual(res.exit_code, 1)
+        self.assertEqual(len(captured_prev_dirs), 1)
+        self.assertIsNotNone(captured_prev_dirs[0])
+        assert captured_prev_dirs[0] is not None
+        self.assertTrue(captured_prev_dirs[0].endswith(os.path.join("", "metadata")))
+
+    def test_get_keys_known_good_keeps_keyowner_and_online_skips_untagged(self):
+        """_get_keys(known_good=True) keeps keyowner/online keys and skips untagged."""
+        prev_dir, cur_dir = self._setup_dirs()
+        _, online_key = self._make_online_key("good-kms:targets")
+        offline_key = deepcopy(CryptoSigner.generate_ed25519().public_key)
+        offline_key.unrecognized_fields["x-tuf-on-ci-keyowner"] = "@alice"
+        untagged_key = deepcopy(CryptoSigner.generate_ed25519().public_key)
+
+        root = Root()
+        root.add_key(online_key, "targets")
+        root.add_key(offline_key, "targets")
+        root.add_key(untagged_key, "targets")
+        Metadata(root).to_file(os.path.join(prev_dir, "root.json"))
+
+        repo = CIRepository(cur_dir, prev_dir)
+        keyids = {k.keyid for k in repo._get_keys("targets", known_good=True)}
+        self.assertEqual(keyids, {online_key.keyid, offline_key.keyid})
 
 
 if __name__ == "__main__":

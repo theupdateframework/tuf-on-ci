@@ -164,19 +164,22 @@ class CIRepository(Repository):
             else:
                 delegator = self.targets()
 
-        r = delegator.get_delegated_role(role)
         keys = []
-        for keyid in r.keyids:
-            try:
+        try:
+            r = delegator.get_delegated_role(role)
+            for keyid in r.keyids:
                 key = delegator.get_key(keyid)
-                if known_good and TAG_KEYOWNER not in key.unrecognized_fields:
+                if known_good and (
+                    TAG_KEYOWNER not in key.unrecognized_fields
+                    and TAG_ONLINE_URI not in key.unrecognized_fields
+                ):
                     # this is allowed for repo import case: we cannot identify known
                     # good keys and have to trust that delegations have not changed
                     continue
 
                 keys.append(key)
-            except ValueError:
-                pass
+        except ValueError:
+            pass  # role is not delegated or key was not found
         return keys
 
     def open(self, role: str) -> Metadata:
@@ -266,15 +269,24 @@ class CIRepository(Repository):
     def sign(self, rolename: str) -> bool:
         """Sign without payload changes
 
-        Only targets roles are supported."""
+        Only targets roles are supported. Signing keys are read from the
+        known-good delegator (prev_dir) so an unsigned branch cannot inject
+        an online signing URI.
+        """
+        if rolename in ["root", "timestamp", "snapshot"]:
+            raise ValueError(f"Non-targets role '{rolename}' cannot be signed")
+
+        if self._prev_dir is None:
+            raise ValueError("Known-good metadata directory is required for signing")
+
         fname = self._get_filename(rolename)
 
         if not os.path.exists(fname):
             return False
 
-        # sign the metadata
+        # Read online keys only from known-good delegating metadata
         valid_keys = []
-        for k in self._get_keys(rolename):
+        for k in self._get_keys(rolename, known_good=True):
             if TAG_ONLINE_URI in k.unrecognized_fields:
                 valid_keys.append(k)
 
@@ -283,6 +295,9 @@ class CIRepository(Repository):
 
         with open(fname, "rb") as f:
             md = Metadata.from_bytes(f.read())
+
+        if not isinstance(md.signed, Targets):
+            raise ValueError(f"Metadata for role '{rolename}' is not Targets")
 
         for k in valid_keys:
             uri = k.unrecognized_fields[TAG_ONLINE_URI]

@@ -251,21 +251,33 @@ def online_sign_targets(verbose: int, push: bool, roles: list[str]) -> None:
     event_name = _git(["branch", "--show-current"]).stdout.strip()
     head = _git(["rev-parse", "HEAD"]).stdout.strip()
 
+    # Find the known-good commit
+    merge_base = _git(["merge-base", "origin/main", "HEAD"]).stdout.strip()
+    if head == merge_base:
+        click.echo("This signing event contains no changes yet")
+        sys.exit(1)
+
     signed_targets = []
-    repo = CIRepository("metadata")
-    for role in roles:
-        if role in ["root", "timestamp", "snapshot"]:
-            raise ValueError(f"Non-targets role '{role}' cannot be signed")
+    with TemporaryDirectory() as known_good_dir:
+        _git(["clone", "--quiet", ".", known_good_dir])
+        _git(["-C", known_good_dir, "checkout", "--quiet", merge_base])
 
-        if repo.is_signed(role):
-            click.echo(f"Signing not required for role '{role}'")
-            continue
+        good_metadata = os.path.join(known_good_dir, "metadata")
+        repo = CIRepository("metadata", good_metadata)
 
-        # no need to modify the metadata: just sign what is there
-        if repo.sign(role):
-            msg = f"Online sign targets role {role}"
-            _git(["commit", "-m", msg, "--signoff", "--", f"metadata/{role}.json"])
-            signed_targets.append(f"`{role}`")
+        for role in roles:
+            if role in ["root", "timestamp", "snapshot"]:
+                raise ValueError(f"Non-targets role '{role}' cannot be signed")
+
+            if repo.is_signed(role):
+                click.echo(f"Signing not required for role '{role}'")
+                continue
+
+            # no need to modify the metadata: just sign what is there
+            if repo.sign(role):
+                msg = f"Online sign targets role {role}"
+                _git(["commit", "-m", msg, "--signoff", "--", f"metadata/{role}.json"])
+                signed_targets.append(f"`{role}`")
 
     if signed_targets:
         click.echo("### Online signed targets roles")
