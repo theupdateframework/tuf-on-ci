@@ -162,6 +162,128 @@ class TestDelegationStatusLines(unittest.TestCase):
         self.assertTrue([line for line in lines if "Rotated keys:" in line], lines)
         self.assertFalse([line for line in lines if "Signers:" in line], lines)
 
+    def _targets_repo(self, prev_targets, cur_targets) -> SignerRepository:
+        """Build a SignerRepository with prev and current targets.json."""
+        import shutil
+        from tempfile import mkdtemp
+
+        from tuf.api.metadata import Metadata
+
+        prev_dir = mkdtemp()
+        cur_dir = mkdtemp()
+        self.addCleanup(shutil.rmtree, prev_dir)
+        self.addCleanup(shutil.rmtree, cur_dir)
+        Metadata(prev_targets).to_file(os.path.join(prev_dir, "targets.json"))
+        Metadata(cur_targets).to_file(os.path.join(cur_dir, "targets.json"))
+
+        repo = SignerRepository.__new__(SignerRepository)
+        repo._dir = cur_dir
+        repo._prev_dir = prev_dir
+        return repo
+
+    @staticmethod
+    def _targets_with_delegation(
+        pub: str = "pub-a",
+        paths: list[str] | None = None,
+        path_hash_prefixes: list[str] | None = None,
+        terminating: bool = True,
+    ):
+        from tuf.api.metadata import DelegatedRole, Delegations, Targets
+
+        key = SSlibKey(
+            "kid1",
+            "ed25519",
+            "ed25519",
+            {"public": pub},
+            unrecognized_fields={"x-tuf-on-ci-keyowner": "@alice"},
+        )
+        role = DelegatedRole(
+            "role1",
+            [key.keyid],
+            1,
+            terminating,
+            paths=paths,
+            path_hash_prefixes=path_hash_prefixes,
+        )
+        return Targets(
+            version=2,
+            delegations=Delegations(keys={key.keyid: key}, roles={"role1": role}),
+        )
+
+    def test_key_content_change_with_same_keyid_is_reported(self):
+        """Replacing key bytes under an existing keyid is reported (#920)."""
+        prev_targets = self._targets_with_delegation(pub="pub-old", paths=["role1/*"])
+        cur_targets = self._targets_with_delegation(pub="pub-new", paths=["role1/*"])
+
+        lines = self._targets_repo(prev_targets, cur_targets)._delegation_status_lines(
+            "targets"
+        )
+
+        self.assertIn(" * Modified delegation role1", lines)
+        self.assertIn("   * Modified keys: ['@alice']", lines)
+        self.assertFalse([line for line in lines if "Paths:" in line], lines)
+
+    def test_new_targets_delegation_prints_paths_and_terminating(self):
+        """New targets delegations print paths/path_hash_prefixes and terminating."""
+        from tuf.api.metadata import Targets
+
+        prev_targets = Targets(version=1)
+        cur_paths = self._targets_with_delegation(paths=["role1/*"], terminating=True)
+        lines = self._targets_repo(prev_targets, cur_paths)._delegation_status_lines(
+            "targets"
+        )
+
+        self.assertIn(" * New delegation role1", lines)
+        self.assertIn("   * Paths: ['role1/*']", lines)
+        self.assertIn("   * Terminating: True", lines)
+        self.assertFalse([line for line in lines if "Path hash prefixes:" in line])
+
+        cur_prefixes = self._targets_with_delegation(
+            path_hash_prefixes=["0a", "0b"], terminating=False
+        )
+        lines = self._targets_repo(prev_targets, cur_prefixes)._delegation_status_lines(
+            "targets"
+        )
+
+        self.assertIn("   * Path hash prefixes: ['0a', '0b']", lines)
+        self.assertIn("   * Terminating: False", lines)
+        self.assertFalse([line for line in lines if "Paths:" in line])
+
+    def test_modified_paths_prefixes_and_terminating_are_reported(self):
+        """Changes to paths, path_hash_prefixes, and terminating are printed (#920)."""
+        prev_targets = self._targets_with_delegation(
+            paths=["role1/*"], terminating=True
+        )
+        cur_targets = self._targets_with_delegation(
+            paths=["role1/*", "extra/*"], terminating=False
+        )
+        lines = self._targets_repo(prev_targets, cur_targets)._delegation_status_lines(
+            "targets"
+        )
+
+        self.assertIn(" * Modified delegation role1", lines)
+        self.assertIn(
+            "   * Paths: ['role1/*', 'extra/*'] (was: ['role1/*'])",
+            lines,
+        )
+        self.assertIn("   * Terminating: False (was: True)", lines)
+        self.assertFalse([line for line in lines if "Modified keys:" in line])
+
+        prev_p = self._targets_with_delegation(
+            path_hash_prefixes=["00"], terminating=True
+        )
+        cur_p = self._targets_with_delegation(
+            path_hash_prefixes=["00", "01"], terminating=True
+        )
+        lines_p = self._targets_repo(prev_p, cur_p)._delegation_status_lines("targets")
+
+        self.assertIn(" * Modified delegation role1", lines_p)
+        self.assertIn(
+            "   * Path hash prefixes: ['00', '01'] (was: ['00'])",
+            lines_p,
+        )
+        self.assertFalse([line for line in lines_p if "Terminating:" in line])
+
 
 class TestFindChangedRoles(unittest.TestCase):
     """Test which roles a signing event is considered to have changed"""
