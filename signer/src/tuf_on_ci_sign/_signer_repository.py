@@ -755,8 +755,6 @@ class SignerRepository(Repository):
 
     def _delegation_status_lines(self, rolename: str) -> list[str]:
         """Return information about delegation changes"""
-        # NOTE key content changes are currently not noticed
-        # (think keyid staying the same but public key bytes changing)
 
         def _get_signer_name(key: Key) -> str:
             if TAG_ONLINE_URI in key.unrecognized_fields:
@@ -808,12 +806,29 @@ class SignerRepository(Repository):
                 output.append(
                     f"   * Signers: {role.threshold}/{len(signers)} of {signers}"
                 )
+                if isinstance(role, DelegatedRole):
+                    if role.paths is not None:
+                        output.append(f"   * Paths: {role.paths}")
+                    if role.path_hash_prefixes is not None:
+                        output.append(
+                            f"   * Path hash prefixes: {role.path_hash_prefixes}"
+                        )
+                    output.append(f"   * Terminating: {role.terminating}")
             else:
                 old_role = old_delegations[name]
                 old_keys = self._get_keys(name, known_good=True)
                 old_signers = [_get_signer_name(key) for key in old_keys]
+                old_by_id = {key.keyid: key for key in old_keys}
+                modified_keys = list(
+                    dict.fromkeys(
+                        _get_signer_name(key)
+                        for key in keys
+                        if key.keyid in old_by_id
+                        and key.to_dict() != old_by_id[key.keyid].to_dict()
+                    )
+                )
 
-                if role != old_role:
+                if role != old_role or modified_keys:
                     output.append(f" * Modified {title}")
                     # Only describe what actually changed. A delegation also
                     # carries the expiry and signing periods, so a change to
@@ -847,6 +862,20 @@ class SignerRepository(Repository):
                     ]
                     if rotated:
                         output.append(f"   * Rotated keys: {rotated}")
+                    if modified_keys:
+                        output.append(f"   * Modified keys: {modified_keys}")
+                    if isinstance(role, DelegatedRole) and isinstance(
+                        old_role, DelegatedRole
+                    ):
+                        for attr, label in (
+                            ("paths", "Paths"),
+                            ("path_hash_prefixes", "Path hash prefixes"),
+                            ("terminating", "Terminating"),
+                        ):
+                            val = getattr(role, attr)
+                            old_val = getattr(old_role, attr)
+                            if val != old_val:
+                                output.append(f"   * {label}: {val} (was: {old_val})")
                     for field, label in (
                         ("x-tuf-on-ci-expiry-period", "Expiry period"),
                         ("x-tuf-on-ci-signing-period", "Signing period"),
