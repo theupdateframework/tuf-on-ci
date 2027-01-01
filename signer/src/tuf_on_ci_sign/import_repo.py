@@ -194,7 +194,7 @@ def import_repo(verbose: int, push: bool, event_name: str, import_file: str | No
             repo.force_compliant_keyids("targets")
 
             git_expect(["add", "metadata"])
-            git_expect(
+            git_echo(
                 ["commit", "-m", f"Repo import by {user_config.name}", "--signoff"]
             )
 
@@ -206,9 +206,7 @@ def import_repo(verbose: int, push: bool, event_name: str, import_file: str | No
                     repo.sign(rolename)
 
                 git_expect(["add", "metadata/"])
-                git_expect(
-                    ["commit", "-m", f"Signed by {user_config.name}", "--signoff"]
-                )
+                git_echo(["commit", "-m", f"Signed by {user_config.name}", "--signoff"])
 
             if push:
                 branch = f"{user_config.push_remote}/{event_name}"
