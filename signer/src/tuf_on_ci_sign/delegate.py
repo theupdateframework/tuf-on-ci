@@ -26,6 +26,7 @@ from tuf_on_ci_sign._common import (
     bold,
     get_repo_name,
     get_signing_key_input,
+    git_echo,
     git_expect,
     push_changes,
     signing_event,
@@ -478,7 +479,7 @@ def delegate(
             else:
                 msg = "Initial root and targets"
             git_expect(["add", "metadata/"])
-            git_expect(["commit", "-m", msg, "--signoff", "--", "metadata"])
+            git_echo(["commit", "-m", msg, "--signoff", "--", "metadata"])
 
             if repo.unsigned:
                 click.echo(f"Your signature is required for role(s) {repo.unsigned}.")
@@ -488,9 +489,7 @@ def delegate(
                     repo.sign(rolename)
 
                 git_expect(["add", "metadata/"])
-                git_expect(
-                    ["commit", "-m", f"Signed by {user_config.name}", "--signoff"]
-                )
+                git_echo(["commit", "-m", f"Signed by {user_config.name}", "--signoff"])
             for rolename, invitees in repo.waiting_for_invites().items():
                 click.echo(
                     f"Role {rolename} cannot be signed yet: waiting for open "

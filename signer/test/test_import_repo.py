@@ -1,8 +1,11 @@
 import os
 import unittest
 from tempfile import TemporaryDirectory
+from unittest import mock
 
-from tuf_on_ci_sign.import_repo import _find_roles
+from click.testing import CliRunner
+
+from tuf_on_ci_sign.import_repo import _find_roles, import_repo
 
 
 class TestFindRoles(unittest.TestCase):
@@ -42,6 +45,49 @@ class TestFindRoles(unittest.TestCase):
         )
 
         self.assertEqual(_find_roles(metadata_dir), ["root", "targets"])
+
+
+class TestImportRepoGitCommit(unittest.TestCase):
+    @mock.patch("tuf_on_ci_sign.import_repo._find_roles", return_value=[])
+    @mock.patch("tuf_on_ci_sign.import_repo.signing_event")
+    @mock.patch("tuf_on_ci_sign.import_repo.User")
+    @mock.patch("tuf_on_ci_sign._common.subprocess.run")
+    def test_commits_do_not_capture_output(
+        self,
+        mock_run,
+        mock_user_cls,
+        mock_signing_event,
+        _mock_find_roles,
+    ):
+        mock_run.side_effect = lambda cmd, **_kwargs: mock.MagicMock(
+            stdout="/repo\n" if cmd == ["git", "rev-parse", "--show-toplevel"] else ""
+        )
+        mock_user_cls.return_value = mock.MagicMock()
+        mock_user_cls.return_value.name = "@alice"
+
+        repo = mock.MagicMock()
+        repo.unsigned = ["root"]
+        repo.status.return_value = "root status"
+        mock_signing_event.return_value.__enter__.return_value = repo
+
+        res = CliRunner().invoke(import_repo, ["--no-push", "sign/import"])
+        self.assertEqual(res.exit_code, 0, res.output)
+
+        commit_calls = [
+            c for c in mock_run.call_args_list if c.args[0][:2] == ["git", "commit"]
+        ]
+        self.assertEqual(len(commit_calls), 2)
+        self.assertEqual(
+            commit_calls[0].args[0],
+            ["git", "commit", "-m", "Repo import by @alice", "--signoff"],
+        )
+        self.assertEqual(
+            commit_calls[1].args[0],
+            ["git", "commit", "-m", "Signed by @alice", "--signoff"],
+        )
+        for call in commit_calls:
+            self.assertFalse(call.kwargs.get("capture_output", False))
+            self.assertTrue(call.kwargs.get("check"))
 
 
 if __name__ == "__main__":

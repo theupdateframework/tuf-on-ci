@@ -1,12 +1,13 @@
-"""Tests for tuf_on_ci_sign.delegate interactive offline role input."""
+"""Tests for tuf_on_ci_sign.delegate interactive offline role input and commits."""
 
 import unittest
+from unittest import mock
 
 import click
 from click.testing import CliRunner
 
-from tuf_on_ci_sign._signer_repository import OfflineConfig
-from tuf_on_ci_sign.delegate import _get_offline_input
+from tuf_on_ci_sign._signer_repository import OfflineConfig, SignerState
+from tuf_on_ci_sign.delegate import _get_offline_input, delegate
 
 
 class OfflineInputTestCase(unittest.TestCase):
@@ -82,6 +83,61 @@ class TestOfflineRotateInput(OfflineInputTestCase):
         self.assertEqual(res.exit_code, 0, res.output)
         self.assertIn("@invited does not have a key to rotate", res.output)
         self.assertEqual(box["rotate"], ["@alice"])
+
+
+class TestDelegateGitCommit(unittest.TestCase):
+    @mock.patch("tuf_on_ci_sign.delegate._update_offline_role", return_value=True)
+    @mock.patch("tuf_on_ci_sign.delegate.signing_event")
+    @mock.patch("tuf_on_ci_sign.delegate.User")
+    @mock.patch("tuf_on_ci_sign.delegate.application_update_reminder")
+    @mock.patch("tuf_on_ci_sign._common.subprocess.run")
+    def test_commits_do_not_capture_output(
+        self,
+        mock_run,
+        _mock_reminder,
+        mock_user_cls,
+        mock_signing_event,
+        _mock_update_offline,
+    ):
+        mock_run.side_effect = lambda cmd, **_kwargs: mock.MagicMock(
+            stdout="/repo\n" if cmd == ["git", "rev-parse", "--show-toplevel"] else ""
+        )
+        mock_user_cls.return_value = mock.MagicMock()
+        mock_user_cls.return_value.name = "@alice"
+
+        repo = mock.MagicMock()
+        repo.state = SignerState.SIGNATURE_NEEDED
+        repo.unsigned = ["targets"]
+        repo.status.return_value = "targets status"
+        repo.waiting_for_invites.return_value = {}
+        mock_signing_event.return_value.__enter__.return_value = repo
+
+        res = CliRunner().invoke(delegate, ["--no-push", "sign/event", "targets"])
+        self.assertEqual(res.exit_code, 0, res.output)
+
+        commit_calls = [
+            c for c in mock_run.call_args_list if c.args[0][:2] == ["git", "commit"]
+        ]
+        self.assertEqual(len(commit_calls), 2)
+        self.assertEqual(
+            commit_calls[0].args[0],
+            [
+                "git",
+                "commit",
+                "-m",
+                "'targets' role/delegation change",
+                "--signoff",
+                "--",
+                "metadata",
+            ],
+        )
+        self.assertEqual(
+            commit_calls[1].args[0],
+            ["git", "commit", "-m", "Signed by @alice", "--signoff"],
+        )
+        for call in commit_calls:
+            self.assertFalse(call.kwargs.get("capture_output", False))
+            self.assertTrue(call.kwargs.get("check"))
 
 
 if __name__ == "__main__":
