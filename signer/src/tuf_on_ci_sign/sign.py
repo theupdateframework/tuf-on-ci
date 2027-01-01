@@ -10,6 +10,7 @@ import click
 from tuf_on_ci_sign._common import (
     application_update_reminder,
     get_signing_key_input,
+    git_echo,
     git_expect,
     push_changes,
     signing_event,
@@ -78,7 +79,7 @@ def sign(verbose: int, push: bool, event_name: str):
 
         if change_status:
             git_expect(["add", "metadata"])
-            git_expect(["commit", "-m", change_status, "--signoff"])
+            git_echo(["commit", "-m", change_status, "--signoff"])
             if push:
                 push_changes(user_config, event_name, change_status)
             else:
